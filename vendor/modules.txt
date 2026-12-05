@@ -494,8 +494,8 @@ google.golang.org/protobuf/runtime/protoimpl
 # gopkg.in/yaml.v3 v3.0.1
 ## explicit
 gopkg.in/yaml.v3
-# mvdan.cc/xurls/v2 v2.6.0
-## explicit; go 1.22.0
+# mvdan.cc/xurls/v2 v2.7.0
+## explicit; go 1.26.0
 mvdan.cc/xurls/v2
 # sigs.k8s.io/yaml v1.6.0
 ## explicit; go 1.22
