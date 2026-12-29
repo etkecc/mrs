@@ -20,7 +20,7 @@ var mForbidden = utils.MustJSON(&model.MatrixError{
 	Message: "forbidden",
 })
 
-// errorLogger wraps the default error handler and reports 5xx responses at ERROR, which Echo v5 dropped
+// errorLogger wraps the default error handler and reports 5xx responses at warn level
 func errorLogger() echo.HTTPErrorHandler {
 	handler := echo.DefaultHTTPErrorHandler(false)
 	return func(c *echo.Context, err error) {
@@ -29,7 +29,7 @@ func errorLogger() echo.HTTPErrorHandler {
 			code = http.StatusInternalServerError
 		}
 		if code >= http.StatusInternalServerError {
-			c.Logger().Error("request failed",
+			c.Logger().Warn("request failed",
 				"error", err,
 				"status", code,
 				"method", c.Request().Method,

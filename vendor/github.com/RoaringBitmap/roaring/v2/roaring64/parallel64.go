@@ -11,20 +11,17 @@ var defaultWorkerCount = runtime.NumCPU()
 
 // ParOr computes the union (OR) of all provided bitmaps in parallel,
 // where the parameter "parallelism" determines how many workers are to be used
-// (if it is set to 0, a default number of workers is chosen)
+// (if it is set to 0, a default number of workers is chosen).
+// Changing the result does not affect the inputs, and vice versa. With
+// copy-on-write, they may share storage until one of them changes.
 func ParOr(parallelism int, bitmaps ...*Bitmap) *Bitmap {
 	var lKey uint32 = maxUint32
 	var hKey uint32
 
-	bitmapsFiltered := bitmaps[:0]
 	for _, b := range bitmaps {
-		if !b.IsEmpty() {
-			bitmapsFiltered = append(bitmapsFiltered, b)
+		if b.IsEmpty() {
+			continue // no keys
 		}
-	}
-	bitmaps = bitmapsFiltered
-
-	for _, b := range bitmaps {
 		lKey = minOfUint32(lKey, b.highlowcontainer.keys[0])
 		hKey = maxOfUint32(hKey, b.highlowcontainer.keys[b.highlowcontainer.size()-1])
 	}
@@ -32,7 +29,9 @@ func ParOr(parallelism int, bitmaps ...*Bitmap) *Bitmap {
 	if lKey == maxUint32 && hKey == 0 {
 		return New()
 	} else if len(bitmaps) == 1 {
-		return bitmaps[0]
+		// Like the 32-bit ParOr, return a copy: callers such as BSI.ParOr
+		// store the result and later modify it.
+		return bitmaps[0].Clone()
 	}
 	// The following might overflow and we do not want that!
 	// as it might lead to a channel of size 0 later which,
@@ -42,8 +41,16 @@ func ParOr(parallelism int, bitmaps ...*Bitmap) *Bitmap {
 		// All bitmaps have the same key,
 		// we can merge the 32-bit roaring bitmaps in parallel
 		var bms32s = make([]*roaring.Bitmap, 0, len(bitmaps))
+		var last *roaringArray64
 		for _, b := range bitmaps {
-			bms32s = append(bms32s, b.highlowcontainer.containers...)
+			if !b.IsEmpty() {
+				bms32s = append(bms32s, b.highlowcontainer.containers...)
+				last = &b.highlowcontainer
+			}
+		}
+		if len(bms32s) == 1 {
+			// roaring.ParOr would call Clone, see cloneContainerAtIndex.
+			return roaring32AsRoaring64(last.cloneContainerAtIndex(0), lKey)
 		}
 		return roaring32AsRoaring64(roaring.ParOr(parallelism, bms32s...), lKey)
 	}
@@ -60,6 +67,8 @@ func ParOr(parallelism int, bitmaps ...*Bitmap) *Bitmap {
 	} else {
 		chunkCount = int64(parallelism) * 4
 		chunkSize = (int64(keyRange) + chunkCount - 1) / chunkCount
+		// Only schedule chunks whose starting key is within the key range.
+		chunkCount = (int64(keyRange) + chunkSize - 1) / chunkSize
 	}
 
 	if chunkCount*chunkSize < int64(keyRange) {
@@ -254,8 +263,7 @@ func iorOnRange(ra1, ra2 *roaringArray64, start, last uint32) *roaringArray64 {
 				}
 				key1 = ra1.getKeyAtIndex(idx1)
 			} else if key1 > key2 {
-				ra1.insertNewKeyValueAt(idx1, key2, ra2.getContainerAtIndex(idx2))
-				ra1.needCopyOnWrite[idx1] = true
+				ra1.insertNewKeyValueAt(idx1, key2, ra2.cloneContainerAtIndex(idx2))
 				idx2++
 				idx1++
 				length1++
@@ -264,13 +272,8 @@ func iorOnRange(ra1, ra2 *roaringArray64, start, last uint32) *roaringArray64 {
 				}
 				key2 = ra2.getKeyAtIndex(idx2)
 			} else {
-				c1 := ra1.getWritableContainerAtIndex(idx1)
-
 				// ra1.containers[idx1] = c1.lazyIOR(ra2.getContainerAtIndex(idx2))
-				c1.Or(ra2.getContainerAtIndex(idx2))
-				ra1.setContainerAtIndex(idx1, c1)
-
-				ra1.needCopyOnWrite[idx1] = false
+				ra1.orContainerAtIndex(idx1, ra2, idx2)
 				idx1++
 				idx2++
 				if idx1 >= length1 || idx2 >= length2 {

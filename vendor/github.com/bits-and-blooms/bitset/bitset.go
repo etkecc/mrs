@@ -116,12 +116,15 @@ func From(buf []uint64) *BitSet {
 // the From function.
 // As a user of FromWithLength, you are responsible for ensuring
 // that the length is correct: your slice should have length at
-// least (length+63)/64 in 64-bit words.
+// least (length+63)/64 in 64-bit words. Words beyond that are not
+// part of the BitSet: they are ignored, and Words does not return
+// them. They may be overwritten if the BitSet grows.
 func FromWithLength(length uint, set []uint64) *BitSet {
-	if len(set) < wordsNeeded(length) {
+	n := wordsNeeded(length)
+	if len(set) < n {
 		panic("BitSet.FromWithLength: slice is too short")
 	}
-	return &BitSet{length, set}
+	return &BitSet{length, set[:n]}
 }
 
 // Bytes returns the bitset as array of 64-bit words, giving direct access to the internal representation.
@@ -1034,8 +1037,8 @@ func (b *BitSet) Intersection(compare *BitSet) (result *BitSet) {
 	panicIfNull(compare)
 	b, compare = sortByLength(b, compare)
 	result = New(b.length)
-	for i, word := range b.set {
-		result.set[i] = word & compare.set[i]
+	for i := range result.set {
+		result.set[i] = b.set[i] & compare.set[i]
 	}
 	return
 }
@@ -1091,8 +1094,8 @@ func (b *BitSet) Union(compare *BitSet) (result *BitSet) {
 	panicIfNull(compare)
 	b, compare = sortByLength(b, compare)
 	result = compare.Clone()
-	for i, word := range b.set {
-		result.set[i] = word | compare.set[i]
+	for i := 0; i < b.wordCount(); i++ {
+		result.set[i] = b.set[i] | compare.set[i]
 	}
 	return
 }
@@ -1150,8 +1153,8 @@ func (b *BitSet) SymmetricDifference(compare *BitSet) (result *BitSet) {
 	b, compare = sortByLength(b, compare)
 	// compare is bigger, so clone it
 	result = compare.Clone()
-	for i, word := range b.set {
-		result.set[i] = word ^ compare.set[i]
+	for i := 0; i < b.wordCount(); i++ {
+		result.set[i] = b.set[i] ^ compare.set[i]
 	}
 	return
 }
@@ -1216,8 +1219,8 @@ func (b *BitSet) cleanLastWord() {
 func (b *BitSet) Complement() (result *BitSet) {
 	panicIfNull(b)
 	result = New(b.length)
-	for i, word := range b.set {
-		result.set[i] = ^word
+	for i := range result.set {
+		result.set[i] = ^b.set[i]
 	}
 	result.cleanLastWord()
 	return
@@ -1369,6 +1372,49 @@ func (b *BitSet) WriteTo(stream io.Writer) (int64, error) {
 	return int64(b.BinaryStorageSize()), nil
 }
 
+// errLengthOutOfRange is returned when a serialized length would make
+// the backing array larger than Go can allocate.
+var errLengthOutOfRange = errors.New("unmarshalling error: length out of range")
+
+// maxBackingBytes is the largest word-slice allocation ReadFrom will
+// request on common 64-bit ports. make panics ("makeslice: len out of
+// range") when the product of length and element size exceeds the
+// runtime maxAlloc, which is 1<<48 bytes there. Ports with a smaller
+// maxAlloc (ios/arm64 is 1<<40) are handled by allocWords. 32-bit
+// ports never reach this: wordsNeeded tops out near 512 MiB.
+const maxBackingBytes = uint64(1) << 48
+
+// allocWords allocates the backing array. On ports whose maxAlloc is
+// below maxBackingBytes, make panics instead of returning; that panic
+// becomes errLengthOutOfRange so ReadFrom does not crash the caller.
+func allocWords(nWords int) (s []uint64, err error) {
+	defer func() {
+		if recover() != nil {
+			s = nil
+			err = errLengthOutOfRange
+		}
+	}()
+	s = make([]uint64, nWords)
+	return s, nil
+}
+
+// bytesRemaining reports how many unread bytes r still holds, when r
+// exposes that the way bytes.Buffer, bytes.Reader and strings.Reader do.
+func bytesRemaining(r io.Reader) (int, bool) {
+	type remaining interface {
+		Len() int
+	}
+	lr, ok := r.(remaining)
+	if !ok {
+		return 0, false
+	}
+	n := lr.Len()
+	if n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 // ReadFrom reads a BitSet from a stream written using WriteTo
 // The format is:
 // 1. uint64 length
@@ -1378,7 +1424,8 @@ func (b *BitSet) WriteTo(stream io.Writer) (int64, error) {
 // If the current BitSet is not large enough to hold the data,
 // it is extended. In case of error, the BitSet is either
 // left unchanged or made empty if the error occurs too late
-// to preserve the content.
+// to preserve the content. A length too large to allocate
+// returns an error and leaves the BitSet unchanged.
 //
 // Performance: if this function is used to read from a disk or network
 // connection, it might be beneficial to wrap the stream in a bufio.Reader.
@@ -1400,11 +1447,32 @@ func (b *BitSet) ReadFrom(stream io.Reader) (int64, error) {
 	if uint64(newlength) != length {
 		return 0, errors.New("unmarshalling error: type mismatch")
 	}
-	nWords := wordsNeeded(uint(newlength))
-	if cap(b.set) >= nWords {
-		b.set = b.set[:nWords]
+	nWords := wordsNeeded(newlength)
+	if nWords < 0 || uint64(nWords) > maxBackingBytes/wordBytes {
+		return 0, errLengthOutOfRange
+	}
+	// The payload is not in the buffer. Fail before allocating.
+	// Drain what remains so the reader ends up where a failed
+	// payload read would have left it.
+	if rem, ok := bytesRemaining(stream); ok && rem < nWords*wordBytes {
+		if rem > 0 {
+			_, _ = io.CopyN(io.Discard, stream, int64(rem))
+		}
+		b.set = b.set[:0]
+		b.length = 0
+		return 0, io.ErrUnexpectedEOF
+	}
+
+	fresh := cap(b.set) < nWords
+	if fresh {
+		var words []uint64
+		words, err = allocWords(nWords)
+		if err != nil {
+			return 0, err
+		}
+		b.set = words
 	} else {
-		b.set = make([]uint64, nWords)
+		b.set = b.set[:nWords]
 	}
 
 	b.length = newlength
@@ -1415,8 +1483,13 @@ func (b *BitSet) ReadFrom(stream io.Reader) (int64, error) {
 			err = io.ErrUnexpectedEOF
 		}
 		// We do not want to leave the BitSet partially filled as
-		// it is error prone.
-		b.set = b.set[:0]
+		// it is error prone. Drop a slice we just allocated so a
+		// failed read does not pin it.
+		if fresh {
+			b.set = nil
+		} else {
+			b.set = b.set[:0]
+		}
 		b.length = 0
 		return 0, err
 	}
@@ -1448,14 +1521,18 @@ func (b *BitSet) UnmarshalBinary(data []byte) error {
 
 // MarshalJSON marshals a BitSet as a JSON structure
 func (b BitSet) MarshalJSON() ([]byte, error) {
-	buffer := bytes.NewBuffer(make([]byte, 0, b.BinaryStorageSize()))
-	_, err := b.WriteTo(buffer)
-	if err != nil {
-		return nil, err
+	// Same layout as WriteTo: length followed by just the logical words.
+	buf := make([]byte, b.BinaryStorageSize())
+	binaryOrder.PutUint64(buf, uint64(b.length))
+	for i, word := range b.set[:b.wordCount()] {
+		binaryOrder.PutUint64(buf[wordBytes*(i+1):], word)
 	}
 
-	// URLEncode all bytes
-	return json.Marshal(base64Encoding.EncodeToString(buffer.Bytes()))
+	// Neither supported base64 alphabet needs JSON escaping.
+	out := make([]byte, base64Encoding.EncodedLen(len(buf))+2)
+	out[0], out[len(out)-1] = '"', '"'
+	base64Encoding.Encode(out[1:], buf)
+	return out, nil
 }
 
 // UnmarshalJSON unmarshals a BitSet from JSON created using MarshalJSON
@@ -1769,7 +1846,7 @@ func (b *BitSet) DepositTo(mask *BitSet, dst *BitSet) {
 	panicIfNull(mask)
 	panicIfNull(dst)
 
-	if len(dst.set) == 0 || len(mask.set) == 0 || len(b.set) == 0 {
+	if dst.length == 0 || len(mask.set) == 0 || len(b.set) == 0 {
 		return
 	}
 
@@ -1779,10 +1856,19 @@ func (b *BitSet) DepositTo(mask *BitSet, dst *BitSet) {
 		length = len(dst.set)
 	}
 
-	// Process each word
+	// FromWithLength may include padding words beyond the destination length.
+	last := int((dst.length - 1) >> log2WordSize)
+	if length > last+1 {
+		length = last + 1
+	}
 	for i := 0; i < length; i++ {
-		if mask.set[i] == 0 {
+		m := mask.set[i]
+		if m == 0 {
 			continue // Skip words with no bits to deposit
+		}
+
+		if i == last && !dst.isLenExactMultiple() {
+			m &= allBits >> (wordSize - wordsIndex(dst.length))
 		}
 
 		// Calculate source word index
@@ -1803,7 +1889,7 @@ func (b *BitSet) DepositTo(mask *BitSet, dst *BitSet) {
 		}
 
 		// Deposit bits according to mask
-		dst.set[i] = (dst.set[i] &^ mask.set[i]) | pdep(sourceBits, mask.set[i])
+		dst.set[i] = (dst.set[i] &^ m) | pdep(sourceBits, m)
 		inPos += uint(bits.OnesCount64(mask.set[i]))
 	}
 }

@@ -140,7 +140,6 @@ func (s *Search) Search(ctx context.Context, req *http.Request, q, sortBy string
 		"offset", offset,
 		"results", len(results),
 		"total", total,
-		"built_query", builtQuery,
 	)
 	if err != nil {
 		return nil, 0, err

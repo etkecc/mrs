@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/RoaringBitmap/roaring/v2"
+	"github.com/RoaringBitmap/roaring/v2/internal"
 )
 
 type roaringArray64 struct {
@@ -11,6 +12,10 @@ type roaringArray64 struct {
 	containers      []*roaring.Bitmap
 	needCopyOnWrite []bool
 	copyOnWrite     bool
+	// borrowed is true if the container with key 0 may be a 32-bit bitmap that the
+	// caller can still modify (see Roaring32AsRoaring64), even with needCopyOnWrite
+	// set. The other containers are never borrowed.
+	borrowed bool
 }
 
 var (
@@ -21,16 +26,23 @@ var (
 )
 
 // runOptimize compresses the element containers to minimize space consumed.
-// Q: how does this interact with copyOnWrite and needCopyOnWrite?
-// A: since we aren't changing the logical content, just the representation,
-//
-//	we don't bother to check the needCopyOnWrite bits. We replace
-//	(possibly all) elements of ra.containers in-place with space
-//	optimized versions.
+// Another bitmap, possibly used by another goroutine, may hold the containers that
+// need copy-on-write. We do not modify them: if there is something to optimize, we
+// replace them with an optimized copy. The caller can still modify a borrowed
+// container, so that the copy cannot share its containers.
 func (ra *roaringArray64) runOptimize() {
-	for i := range ra.containers {
-		ra.containers[i].RunOptimize()
+	for i, c := range ra.containers {
+		if !ra.needCopyOnWrite[i] {
+			c.RunOptimize()
+		} else if optimized := internal.RunOptimizeShared(c, !ra.isBorrowed(i)).(*roaring.Bitmap); optimized != c {
+			ra.replaceSharedContainer(i, optimized)
+		}
 	}
+}
+
+// isBorrowed returns true if the caller may still modify the container at index i.
+func (ra *roaringArray64) isBorrowed(i int) bool {
+	return ra.borrowed && ra.keys[i] == 0
 }
 
 func (ra *roaringArray64) appendContainer(key uint32, value *roaring.Bitmap, mustCopyOnWrite bool) {
@@ -41,6 +53,7 @@ func (ra *roaringArray64) appendContainer(key uint32, value *roaring.Bitmap, mus
 
 func (ra *roaringArray64) appendWithoutCopy(sa roaringArray64, startingindex int) {
 	mustCopyOnWrite := sa.needCopyOnWrite[startingindex]
+	ra.borrowed = ra.borrowed || sa.borrowed
 	ra.appendContainer(sa.keys[startingindex], sa.containers[startingindex], mustCopyOnWrite)
 }
 
@@ -49,12 +62,12 @@ func (ra *roaringArray64) appendCopy(sa roaringArray64, startingindex int) {
 	copyonwrite := (ra.copyOnWrite && sa.copyOnWrite) || sa.needsCopyOnWrite(startingindex)
 	if !copyonwrite {
 		// since there is no copy-on-write, we need to clone the container (this is important)
-		ra.appendContainer(sa.keys[startingindex], sa.containers[startingindex].Clone(), copyonwrite)
+		ra.appendContainer(sa.keys[startingindex], sa.cloneContainerAtIndex(startingindex), copyonwrite)
 	} else {
-		ra.appendContainer(sa.keys[startingindex], sa.containers[startingindex].Clone(), copyonwrite)
 		if !sa.needsCopyOnWrite(startingindex) {
 			sa.setNeedsCopyOnWrite(startingindex)
 		}
+		ra.appendContainer(sa.keys[startingindex], sa.cloneContainerAtIndex(startingindex), copyonwrite)
 	}
 }
 
@@ -73,6 +86,7 @@ func (ra *roaringArray64) appendCopyMany(sa roaringArray64, startingindex, end i
 func (ra *roaringArray64) appendCopiesUntil(sa roaringArray64, stoppingKey uint32) {
 	// cow only if the two request it, or if we already have a lightweight copy
 	copyonwrite := ra.copyOnWrite && sa.copyOnWrite
+	ra.borrowed = ra.borrowed || sa.borrowed
 
 	for i := 0; i < sa.size(); i++ {
 		if sa.keys[i] >= stoppingKey {
@@ -95,6 +109,7 @@ func (ra *roaringArray64) appendCopiesUntil(sa roaringArray64, stoppingKey uint3
 func (ra *roaringArray64) appendCopiesAfter(sa roaringArray64, beforeStart uint32) {
 	// cow only if the two request it, or if we already have a lightweight copy
 	copyonwrite := ra.copyOnWrite && sa.copyOnWrite
+	ra.borrowed = ra.borrowed || sa.borrowed
 
 	startLocation := sa.getIndex(beforeStart)
 	if startLocation >= 0 {
@@ -141,6 +156,28 @@ func (ra *roaringArray64) resize(newsize int) {
 	ra.keys = ra.keys[:newsize]
 	ra.containers = ra.containers[:newsize]
 	ra.needCopyOnWrite = ra.needCopyOnWrite[:newsize]
+	if newsize == 0 {
+		ra.borrowed = false
+	}
+}
+
+// reserveForRead empties ra before deserializing size buckets into it. The
+// preallocation is capped so that a corrupt header claiming billions of buckets
+// costs nothing until the buckets actually show up.
+func (ra *roaringArray64) reserveForRead(size uint64) {
+	ra.resize(0)
+	if size > 1024 {
+		size = 1024
+	}
+	if uint64(cap(ra.keys)) < size {
+		ra.keys = make([]uint32, 0, size)
+	}
+	if uint64(cap(ra.containers)) < size {
+		ra.containers = make([]*roaring.Bitmap, 0, size)
+	}
+	if uint64(cap(ra.needCopyOnWrite)) < size {
+		ra.needCopyOnWrite = make([]bool, 0, size)
+	}
 }
 
 func (ra *roaringArray64) clear() {
@@ -154,6 +191,7 @@ func (ra *roaringArray64) clone() *roaringArray64 {
 
 	// this is where copyOnWrite is used.
 	if ra.copyOnWrite {
+		sa.borrowed = ra.borrowed
 		sa.keys = make([]uint32, len(ra.keys))
 		copy(sa.keys, ra.keys)
 		sa.containers = make([]*roaring.Bitmap, len(ra.containers))
@@ -161,7 +199,7 @@ func (ra *roaringArray64) clone() *roaringArray64 {
 		sa.needCopyOnWrite = make([]bool, len(ra.needCopyOnWrite))
 
 		ra.markAllAsNeedingCopyOnWrite()
-		sa.markAllAsNeedingCopyOnWrite()
+		copy(sa.needCopyOnWrite, ra.needCopyOnWrite)
 
 		// sa.needCopyOnWrite is shared
 	} else {
@@ -172,7 +210,7 @@ func (ra *roaringArray64) clone() *roaringArray64 {
 
 		sa.containers = make([]*roaring.Bitmap, len(ra.containers))
 		for i := range sa.containers {
-			sa.containers[i] = ra.containers[i].Clone()
+			sa.containers[i] = ra.cloneContainerAtIndex(i)
 		}
 
 		sa.needCopyOnWrite = make([]bool, len(ra.needCopyOnWrite))
@@ -186,9 +224,10 @@ func (ra *roaringArray64) clone() *roaringArray64 {
 func (ra *roaringArray64) cloneCopyOnWriteContainers() {
 	for i, needCopyOnWrite := range ra.needCopyOnWrite {
 		if needCopyOnWrite {
-			ra.containers[i] = ra.containers[i].Clone()
-			ra.needCopyOnWrite[i] = false
+			ra.replaceSharedContainer(i, ra.cloneContainerAtIndex(i))
 		}
+		// Even an unshared bucket may contain buffer-backed containers.
+		ra.containers[i].CloneCopyOnWriteContainers()
 	}
 }
 
@@ -205,16 +244,75 @@ func (ra *roaringArray64) getContainer(x uint32) *roaring.Bitmap {
 	return ra.containers[i]
 }
 
+func (ra *roaringArray64) getContainerForContains(x uint32) *roaring.Bitmap {
+	keys := ra.keys
+	low, high := 0, len(keys)
+	for high-low > 16 {
+		middle := int(uint(low+high) >> 1)
+		if keys[middle] < x {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	for low < high && keys[low] < x {
+		low++
+	}
+	if low < len(keys) && keys[low] == x {
+		return ra.containers[low]
+	}
+	return nil
+}
+
 func (ra *roaringArray64) getContainerAtIndex(i int) *roaring.Bitmap {
 	return ra.containers[i]
 }
 
 func (ra *roaringArray64) getWritableContainerAtIndex(i int) *roaring.Bitmap {
 	if ra.needCopyOnWrite[i] {
-		ra.containers[i] = ra.containers[i].Clone()
-		ra.needCopyOnWrite[i] = false
+		ra.replaceSharedContainer(i, ra.cloneContainerAtIndex(i))
 	}
 	return ra.containers[i]
+}
+
+// replaceSharedContainer replaces the container at index i, which needs copy-on-write,
+// with a copy that only ra holds. The copy is therefore not borrowed.
+func (ra *roaringArray64) replaceSharedContainer(i int, c *roaring.Bitmap) {
+	if ra.isBorrowed(i) {
+		ra.borrowed = false
+	}
+	ra.containers[i] = c
+	ra.needCopyOnWrite[i] = false
+}
+
+// cloneContainerAtIndex returns a copy of the container at index i. If the
+// container is shared, other goroutines may be using it through another bitmap,
+// so it must not be modified. Its Clone method does modify it when it uses
+// copy-on-write: it marks its own containers as shared.
+func (ra *roaringArray64) cloneContainerAtIndex(i int) *roaring.Bitmap {
+	c := ra.containers[i]
+	if !ra.needCopyOnWrite[i] || !c.GetCopyOnWrite() {
+		return c.Clone()
+	}
+	// This shares the containers that are marked as shared: normally all of them,
+	// since setNeedsCopyOnWrite marks them.
+	return internal.CloneShared(c).(*roaring.Bitmap)
+}
+
+// orContainerAtIndex computes the union of the container at index i with the
+// container of other at index j, in place, and returns it. Like
+// cloneContainerAtIndex, it does not modify the container of other if it is shared.
+func (ra *roaringArray64) orContainerAtIndex(i int, other *roaringArray64, j int) *roaring.Bitmap {
+	c := ra.getWritableContainerAtIndex(i)
+	if other.needCopyOnWrite[j] && c.GetCopyOnWrite() {
+		// If both used copy-on-write, Or could mark containers of other as shared.
+		c.SetCopyOnWrite(false)
+		c.Or(other.containers[j])
+		c.SetCopyOnWrite(true)
+	} else {
+		c.Or(other.containers[j])
+	}
+	return c
 }
 
 func (ra *roaringArray64) getIndex(x uint32) int {
@@ -243,6 +341,108 @@ func (ra *roaringArray64) insertNewKeyValueAt(i int, key uint32, value *roaring.
 	ra.needCopyOnWrite = append(ra.needCopyOnWrite, false)
 	copy(ra.needCopyOnWrite[i+1:], ra.needCopyOnWrite[i:])
 	ra.needCopyOnWrite[i] = false
+}
+
+// mergeBulk finishes an in-place union (xor == false) or symmetric difference
+// (xor == true) once the receiver's structure must change and continuing in
+// place would shift the aligned suffix once per changed key -- quadratic when
+// many keys are interleaved. It merges the two suffixes forward into fresh
+// slices in a single pass instead. It mirrors roaringArray.mergeBulk in the
+// root package.
+//
+// The change that triggers it is a source-only key that must be inserted, or
+// (xor only) an aligned pair that cancelled to an empty container. dst is the
+// write cursor: the prefix [0, dst) is already final and copied over unchanged.
+// left/right are the receiver/source scan positions; the caller advances them
+// past an already-consumed aligned-empty pair. For a union a source-only key is
+// always inserted, so dst == left; the xor caller may pass dst < left to drop
+// the emptied container.
+func (ra *roaringArray64) mergeBulk(other *roaringArray64, dst, left, right int, xor bool) {
+	length1 := ra.size()
+	length2 := other.size()
+
+	// First pass over the keys only: count the distinct keys of the two
+	// suffixes, the exact result size for a union and a tight upper bound for
+	// a xor, so the appends below never reallocate.
+	distinct := 0
+	l, r := left, right
+	for l < length1 && r < length2 {
+		if ra.keys[l] < other.keys[r] {
+			l++
+		} else if ra.keys[l] > other.keys[r] {
+			r++
+		} else {
+			l++
+			r++
+		}
+		distinct++
+	}
+	distinct += (length1 - l) + (length2 - r)
+	total := dst + distinct
+	keys := make([]uint32, dst, total)
+	containers := make([]*roaring.Bitmap, dst, total)
+	needCopyOnWrite := make([]bool, dst, total)
+	copy(keys, ra.keys[:dst])
+	copy(containers, ra.containers[:dst])
+	copy(needCopyOnWrite, ra.needCopyOnWrite[:dst])
+
+	for left < length1 && right < length2 {
+		s1 := ra.keys[left]
+		s2 := other.keys[right]
+		if s1 < s2 {
+			keys = append(keys, s1)
+			containers = append(containers, ra.containers[left])
+			needCopyOnWrite = append(needCopyOnWrite, ra.needCopyOnWrite[left])
+			left++
+		} else if s1 > s2 {
+			// An interior source-only key: always cloned, so that later
+			// receiver mutations cannot leak into the source.
+			keys = append(keys, s2)
+			containers = append(containers, other.cloneContainerAtIndex(right))
+			needCopyOnWrite = append(needCopyOnWrite, false)
+			right++
+		} else {
+			var c *roaring.Bitmap
+			if xor {
+				c = roaring.Xor(ra.containers[left], other.containers[right])
+			} else {
+				c = ra.orContainerAtIndex(left, other, right)
+			}
+			// The union of two non-empty containers is never empty, so this
+			// only ever drops a container for xor.
+			if !c.IsEmpty() {
+				keys = append(keys, s1)
+				containers = append(containers, c)
+				needCopyOnWrite = append(needCopyOnWrite, false)
+			}
+			left++
+			right++
+		}
+	}
+	for ; left < length1; left++ {
+		keys = append(keys, ra.keys[left])
+		containers = append(containers, ra.containers[left])
+		needCopyOnWrite = append(needCopyOnWrite, ra.needCopyOnWrite[left])
+	}
+
+	ra.keys = keys
+	ra.containers = containers
+	ra.needCopyOnWrite = needCopyOnWrite
+	// The source keys left over are all past the receiver's last key: append
+	// them as Or and Xor do for their trailing suffix.
+	ra.appendCopyMany(*other, right, length2)
+}
+
+// openGap shifts the entries from index i onward by n positions, leaving n
+// stale entries at i. The caller must overwrite them or remove them with
+// removeIndexRange.
+func (ra *roaringArray64) openGap(i, n int) {
+	ra.keys = append(ra.keys, make([]uint32, n)...)
+	ra.containers = append(ra.containers, make([]*roaring.Bitmap, n)...)
+	ra.needCopyOnWrite = append(ra.needCopyOnWrite, make([]bool, n)...)
+	copy(ra.keys[i+n:], ra.keys[i:])
+	copy(ra.containers[i+n:], ra.containers[i:])
+	copy(ra.needCopyOnWrite[i+n:], ra.needCopyOnWrite[i:])
 }
 
 func (ra *roaringArray64) remove(key uint32) bool {
@@ -397,7 +597,9 @@ func (ra *roaringArray64) advanceUntil(min uint32, pos int) int {
 
 func (ra *roaringArray64) markAllAsNeedingCopyOnWrite() {
 	for i := range ra.needCopyOnWrite {
-		ra.needCopyOnWrite[i] = true
+		if !ra.needCopyOnWrite[i] {
+			ra.setNeedsCopyOnWrite(i)
+		}
 	}
 }
 
@@ -405,7 +607,14 @@ func (ra *roaringArray64) needsCopyOnWrite(i int) bool {
 	return ra.needCopyOnWrite[i]
 }
 
+// setNeedsCopyOnWrite records that the container at index i is shared. From then
+// on, the container must not be modified. If it uses copy-on-write, we therefore
+// mark its own containers as shared now, so that they can be shared later without
+// modifying it (see cloneContainerAtIndex).
 func (ra *roaringArray64) setNeedsCopyOnWrite(i int) {
+	if c := ra.containers[i]; c.GetCopyOnWrite() {
+		internal.MarkShared(c)
+	}
 	ra.needCopyOnWrite[i] = true
 }
 

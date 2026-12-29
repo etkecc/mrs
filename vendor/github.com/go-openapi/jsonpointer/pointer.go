@@ -28,7 +28,9 @@ const (
 //   - if a type implements [JSONSetable], its [JSONSetable.JSONSet] method is used to resolve [Pointer.Set]
 //   - a go map[K]V is interpreted as an object, with K a string type. A named string type is
 //     converted; a map keyed by anything else (e.g. map[int]V) cannot be addressed by a pointer
-//   - a go slice []T is interpreted as an array
+//   - a go slice []T is interpreted as an array. A numeric array index token must be "0" or digits
+//     without a leading zero (RFC 6901 §4): tokens such as "01", "+1" or "-1" report an error. The
+//     terminal "-" token appends on [Pointer.Set] (see [ErrDashToken])
 //   - a go struct is interpreted as an object, with exported fields interpreted as keys
 //   - promoted fields from an embedded struct are traversed, including through an embedded pointer
 //     to a struct. Resolving one on a value whose embedded pointer is nil reports an error
@@ -239,7 +241,32 @@ func (p *Pointer) parse(jsonPointerString string) error {
 	}
 
 	referenceTokens := strings.Split(jsonPointerString, pointerSeparator)
+
+	for _, token := range referenceTokens[1:] {
+		if err := validateEscapes(token); err != nil {
+			return err
+		}
+	}
+
 	p.referenceTokens = append(p.referenceTokens, referenceTokens[1:]...)
+
+	return nil
+}
+
+// validateEscapes reports whether token only uses "~" as part of the RFC 6901
+// escape sequences "~0" and "~1". A "~" followed by anything else (or ending
+// the token) is not a valid reference token: the key it meant to address must
+// be written with "~0" instead, e.g. the key "~2" is addressed as "~02".
+func validateEscapes(token string) error {
+	for i := 0; i < len(token); i++ {
+		if token[i] != '~' {
+			continue
+		}
+		if i+1 >= len(token) || (token[i+1] != '0' && token[i+1] != '1') {
+			return errInvalidEscape(token)
+		}
+		i++
+	}
 
 	return nil
 }
@@ -341,11 +368,7 @@ func rebindChild(node any, decodedToken string, newChild any, nameProvider NameP
 
 	switch rValue.Kind() {
 	case reflect.Struct:
-		nm, ok := nameProvider.GetGoNameForType(rValue.Type(), decodedToken)
-		if !ok {
-			return node, fmt.Errorf("object has no field %q: %w", decodedToken, ErrPointer)
-		}
-		fld, err := fieldByName(rValue, nm)
+		fld, _, err := fieldForToken(rValue, decodedToken, nameProvider)
 		if err != nil {
 			return node, err
 		}
@@ -372,9 +395,9 @@ func rebindChild(node any, decodedToken string, newChild any, nameProvider NameP
 		if decodedToken == dashToken {
 			return node, errDashIntermediate()
 		}
-		idx, err := strconv.Atoi(decodedToken)
+		idx, err := parseArrayIndex(decodedToken)
 		if err != nil {
-			return node, errors.Join(err, ErrPointer)
+			return node, err
 		}
 		elem := rValue.Index(idx)
 		if !elem.CanSet() {
@@ -431,12 +454,7 @@ func (p *Pointer) resolveNodeForToken(node any, decodedToken string, nameProvide
 
 	switch kind {
 	case reflect.Struct:
-		nm, ok := nameProvider.GetGoNameForType(rValue.Type(), decodedToken)
-		if !ok {
-			return nil, fmt.Errorf("object has no field %q: %w", decodedToken, ErrPointer)
-		}
-
-		fld, err := fieldByName(rValue, nm)
+		fld, _, err := fieldForToken(rValue, decodedToken, nameProvider)
 		if err != nil {
 			return nil, err
 		}
@@ -460,9 +478,9 @@ func (p *Pointer) resolveNodeForToken(node any, decodedToken string, nameProvide
 		if decodedToken == dashToken {
 			return nil, errDashIntermediate()
 		}
-		tokenIndex, err := strconv.Atoi(decodedToken)
+		tokenIndex, err := parseArrayIndex(decodedToken)
 		if err != nil {
-			return nil, errors.Join(err, ErrPointer)
+			return nil, err
 		}
 
 		sLength := rValue.Len()
@@ -500,23 +518,64 @@ func isNilableKind(kind reflect.Kind) bool {
 	}
 }
 
-// fieldByName resolves a (possibly promoted) struct field by its go name.
+// fieldForToken resolves the struct field addressed by a reference token, and returns it with its go name.
 //
-// Unlike [reflect.Value.FieldByName], it reports an error instead of panicking when the field is
-// promoted through a nil embedded pointer: the field exists on the type, but there is no value to
-// reach it through.
-func fieldByName(rValue reflect.Value, nm string) (reflect.Value, error) {
-	sf, ok := rValue.Type().FieldByName(nm)
+// It follows the index path from a [FieldIndexProvider], and looks up the go name with any other [NameProvider].
+//
+// Unlike [reflect.Value.FieldByName], it returns an error instead of panicking when the field is promoted through a
+// nil embedded pointer: the field exists on the type, but there is no value to reach it through.
+func fieldForToken(rValue reflect.Value, decodedToken string, nameProvider NameProvider) (reflect.Value, string, error) {
+	tpe := rValue.Type()
+	nm, ok := nameProvider.GetGoNameForType(tpe, decodedToken)
 	if !ok {
-		return reflect.Value{}, errNoField(nm)
+		return reflect.Value{}, "", errNoField(decodedToken)
 	}
 
-	fld, err := rValue.FieldByIndexErr(sf.Index)
+	index, ok := fieldIndexForToken(tpe, decodedToken, nm, nameProvider)
+	if !ok {
+		sf, found := tpe.FieldByName(nm)
+		if !found {
+			return reflect.Value{}, nm, errNoField(nm)
+		}
+		index = sf.Index
+	}
+
+	fld, err := rValue.FieldByIndexErr(index)
 	if err != nil {
-		return reflect.Value{}, errUnreachableField(nm, err)
+		return reflect.Value{}, nm, errUnreachableField(nm, err)
 	}
 
-	return fld, nil
+	return fld, nm, nil
+}
+
+// fieldIndexForToken returns the index path from a [FieldIndexProvider], provided it leads to a field named goName.
+//
+// The names differ when a type embeds a [FieldIndexProvider] and overrides GetGoNameForType only: the override wins.
+func fieldIndexForToken(tpe reflect.Type, decodedToken, goName string, nameProvider NameProvider) ([]int, bool) {
+	provider, ok := nameProvider.(FieldIndexProvider)
+	if !ok {
+		return nil, false
+	}
+
+	index, ok := provider.GetFieldIndexForType(tpe, decodedToken)
+	if !ok || len(index) == 0 {
+		return nil, false
+	}
+
+	// Check every step: a custom provider may return a path that does not exist on tpe.
+	var name string
+	for depth, i := range index {
+		if depth > 0 && tpe.Kind() == reflect.Pointer {
+			tpe = tpe.Elem()
+		}
+		if tpe.Kind() != reflect.Struct || i < 0 || i >= tpe.NumField() {
+			return nil, false
+		}
+		sf := tpe.Field(i)
+		name, tpe = sf.Name, sf.Type
+	}
+
+	return index, name == goName
 }
 
 // mapKeyValue converts a reference token into a value usable as a key of mapType.
@@ -610,12 +669,7 @@ func getSingleImpl(node any, decodedToken string, nameProvider NameProvider) (an
 
 	switch kind {
 	case reflect.Struct:
-		nm, ok := nameProvider.GetGoNameForType(rValue.Type(), decodedToken)
-		if !ok {
-			return nil, kind, fmt.Errorf("object has no field %q: %w", decodedToken, ErrPointer)
-		}
-
-		fld, err := fieldByName(rValue, nm)
+		fld, _, err := fieldForToken(rValue, decodedToken, nameProvider)
 		if err != nil {
 			return nil, kind, err
 		}
@@ -639,9 +693,9 @@ func getSingleImpl(node any, decodedToken string, nameProvider NameProvider) (an
 		if decodedToken == dashToken {
 			return nil, kind, errDashOnGet()
 		}
-		tokenIndex, err := strconv.Atoi(decodedToken)
+		tokenIndex, err := parseArrayIndex(decodedToken)
 		if err != nil {
-			return nil, kind, errors.Join(err, ErrPointer)
+			return nil, kind, err
 		}
 		sLength := rValue.Len()
 		if tokenIndex < 0 || tokenIndex >= sLength {
@@ -670,12 +724,7 @@ func setSingleImpl(node, data any, decodedToken string, nameProvider NameProvide
 
 	switch rValue.Kind() {
 	case reflect.Struct:
-		nm, ok := nameProvider.GetGoNameForType(rValue.Type(), decodedToken)
-		if !ok {
-			return node, errNoField(decodedToken)
-		}
-
-		fld, err := fieldByName(rValue, nm)
+		fld, nm, err := fieldForToken(rValue, decodedToken, nameProvider)
 		if err != nil {
 			return node, err
 		}
@@ -736,9 +785,9 @@ func setSingleImpl(node, data any, decodedToken string, nameProvider NameProvide
 			return newSlice.Interface(), nil
 		}
 
-		tokenIndex, err := strconv.Atoi(decodedToken)
+		tokenIndex, err := parseArrayIndex(decodedToken)
 		if err != nil {
-			return node, errors.Join(err, ErrPointer)
+			return node, err
 		}
 
 		sLength := rValue.Len()
@@ -804,9 +853,9 @@ func offsetSingleArray(dec *json.Decoder, decodedToken string) (int64, error) {
 	if decodedToken == dashToken {
 		return 0, errDashOnOffset()
 	}
-	idx, err := strconv.Atoi(decodedToken)
+	idx, err := parseArrayIndex(decodedToken)
 	if err != nil {
-		return 0, fmt.Errorf("token reference %q is not a number: %w: %w", decodedToken, err, ErrPointer)
+		return 0, err
 	}
 	var i int
 	for i = 0; i < idx && dec.More(); i++ {
@@ -834,6 +883,22 @@ func offsetSingleArray(dec *json.Decoder, decodedToken string) (int64, error) {
 	}
 
 	return dec.InputOffset(), nil
+}
+
+// parseArrayIndex parses a reference token used as an array index.
+//
+// All errors wrap [ErrPointer].
+func parseArrayIndex(decodedToken string) (int, error) {
+	idx, err := strconv.Atoi(decodedToken)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", err, ErrPointer)
+	}
+	// Atoi succeeded, so decodedToken is not empty and holds only an optional sign and digits.
+	if first := decodedToken[0]; first == '+' || first == '-' || (first == '0' && len(decodedToken) > 1) {
+		return 0, errInvalidArrayIndex(decodedToken)
+	}
+
+	return idx, nil
 }
 
 // drainSingle drains a single level of object or array.

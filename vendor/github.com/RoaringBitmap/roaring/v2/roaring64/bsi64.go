@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // BSI is at its simplest is an array of bitmaps that represent an encoded
@@ -18,8 +19,15 @@ import (
 // It depends upon the bitmap libraries.  It is not thread safe, so
 // upstream concurrency guards must be provided.
 type BSI struct {
-	bA           []Bitmap
-	eBM          Bitmap // Existence BitMap
+	bA  []Bitmap
+	eBM Bitmap // Existence BitMap
+	// MaxValue and MinValue are the bounds passed to NewBSI. They select the
+	// initial number of planes. When both are zero, SetValue, SetMany,
+	// SetBigValue, and SetBigMany grow the BSI to fit. Otherwise those setters
+	// leave the plane count alone, and a value that does not fit is truncated
+	// to the low-order bits of that width rather than clamped to the bounds.
+	// Add and Increment may still append planes; they do not update these
+	// fields. No query reads them.
 	MaxValue     int64
 	MinValue     int64
 	runOptimized bool
@@ -31,9 +39,14 @@ type BSIValuePair struct {
 	Value    int64
 }
 
-// NewBSI constructs a new BSI. Note that it is your responsibility to ensure that
-// the min/max values are set correctly. Queries CompareValue, MinMax, etc. will not
-// work correctly if the min/max values are not set correctly.
+// NewBSI constructs a BSI with one sign plane plus enough planes for the
+// significant bits of minValue and maxValue. That signed width often extends
+// past [minValue, maxValue], and a value inside the planes is stored as-is.
+// If either bound is non-zero, SetValue, SetMany, SetBigValue, and SetBigMany
+// do not grow the planes; a value outside that signed width is truncated to
+// its low-order bits, not clamped to [minValue, maxValue]. Add and Increment
+// may still append planes. If both bounds are zero, the BSI grows
+// automatically (see NewDefaultBSI).
 func NewBSI(maxValue int64, minValue int64) *BSI {
 
 	bitszmin := big.NewInt(minValue).BitLen() + 1
@@ -51,7 +64,9 @@ func NewDefaultBSI() *BSI {
 	return NewBSI(int64(0), int64(0))
 }
 
-// RunOptimize attempts to further compress the runs of consecutive values found in the bitmap
+// RunOptimize converts the containers of the underlying bitmaps to their most compact
+// encoding. Calling it again after modifying the BSI can recover space: see
+// Bitmap.RunOptimize.
 func (b *BSI) RunOptimize() {
 	b.eBM.RunOptimize()
 	for i := 0; i < len(b.bA); i++ {
@@ -763,7 +778,9 @@ func (b *BSI) CompareBigValue(parallelism int, op Operation, valueOrStart, end *
 	if foundSet == nil {
 		return parallelExecutor(parallelism, comp, compareValue, &b.eBM)
 	}
-	return parallelExecutor(parallelism, comp, compareValue, foundSet)
+	// A column of foundSet that holds no value cannot match: without the
+	// intersection it would be compared as if it held zero.
+	return parallelExecutor(parallelism, comp, compareValue, And(foundSet, &b.eBM))
 }
 
 func (b *BSI) compareBigValueAsInt64(parallelism int, op Operation, valueOrStart, end *big.Int, foundSet *Bitmap) (*Bitmap, bool) {
@@ -1131,22 +1148,54 @@ func (b *BSI) SumBigValues(foundSet *Bitmap) (sum *big.Int, count uint64) {
 	}
 	sum = new(big.Int)
 	count = foundSet.GetCardinality()
-	resultsChan := make(chan int64, b.BitCount())
-	var wg sync.WaitGroup
-	for i := 0; i < b.BitCount(); i++ {
-		wg.Add(1)
-		go func(j int) {
-			defer wg.Done()
-			resultsChan <- int64(foundSet.AndCardinality(&b.bA[j]) << uint(j))
-		}(i)
+	var cardinalities []uint64
+	// Intersections touch containers, even when the selected IDs are sparse.
+	// Bound the container count by the cardinality and by the span of 16-bit
+	// keys; both are cheap, unlike walking the containers with Stats().
+	parallelism := runtime.GOMAXPROCS(0)
+	if parallelism > 1 && count > 0 &&
+		uint64(len(b.bA))*min(count, foundSet.Maximum()>>16-foundSet.Minimum()>>16+1) >= 256 {
+		workers := parallelism
+		if workers > len(b.bA) {
+			workers = len(b.bA)
+		}
+		counts := make([]uint64, len(b.bA))
+		set := foundSet
+		var wg sync.WaitGroup
+		var next atomic.Uint64
+		wg.Add(workers)
+		for worker := 0; worker < workers; worker++ {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= len(b.bA) {
+						return
+					}
+					counts[i] = set.AndCardinality(&b.bA[i])
+				}
+			}()
+		}
+		wg.Wait()
+		cardinalities = counts
 	}
-	wg.Wait()
-	close(resultsChan)
 
-	for val := range resultsChan {
-		sum.Add(sum, big.NewInt(val))
+	var temp big.Int
+	for i := range b.bA {
+		var cardinality uint64
+		if cardinalities == nil {
+			cardinality = foundSet.AndCardinality(&b.bA[i])
+		} else {
+			cardinality = cardinalities[i]
+		}
+		temp.SetUint64(cardinality)
+		temp.Lsh(&temp, uint(i))
+		if i == b.BitCount() {
+			sum.Sub(sum, &temp)
+		} else {
+			sum.Add(sum, &temp)
+		}
 	}
-	sum.Sub(sum, big.NewInt(int64(foundSet.AndCardinality(&b.bA[b.BitCount()])<<uint(b.BitCount()))))
 
 	return sum, count
 }
@@ -1199,9 +1248,13 @@ func (b *BSI) ParOr(parallelism int, bsis ...*BSI) {
 		}
 	}
 
-	// Make sure we have enough bit slices
+	// Make sure we have enough bit slices. The last plane is the sign, so
+	// widening sign-extends: each new plane is a copy of the old sign plane.
 	for bits > len(b.bA) {
 		bm := Bitmap{}
+		if n := len(b.bA); n > 0 {
+			bm.Or(&b.bA[n-1])
+		}
 		bm.RunOptimize()
 		b.bA = append(b.bA, bm)
 	}
@@ -1212,10 +1265,9 @@ func (b *BSI) ParOr(parallelism int, bsis ...*BSI) {
 		for _, x := range bsis {
 			if len(x.bA) > i {
 				a[i] = append(a[i], &x.bA[i])
-			} else {
-				if b.runOptimized {
-					a[i][0].RunOptimize()
-				}
+			} else if len(x.bA) > 0 {
+				// Sign-extend a narrower BSI with its sign plane.
+				a[i] = append(a[i], &x.bA[len(x.bA)-1])
 			}
 		}
 	}
@@ -1762,11 +1814,16 @@ func (b *BSI) Retain(retain *Bitmap) (dropped uint64) {
 	return
 }
 
-// NewBSIRetainSet - Construct a new BSI from a clone of existing BSI, retain only values contained in foundSet
+// NewBSIRetainSet - Construct a new BSI from a clone of existing BSI, retain only values contained in foundSet.
+// The new BSI has the same width, MaxValue, MinValue and run optimization setting as b.
 func (b *BSI) NewBSIRetainSet(foundSet *Bitmap) *BSI {
 
-	newBSI := NewDefaultBSI()
-	newBSI.bA = make([]Bitmap, b.BitCount()+1)
+	newBSI := &BSI{
+		bA:           make([]Bitmap, len(b.bA)),
+		MaxValue:     b.MaxValue,
+		MinValue:     b.MinValue,
+		runOptimized: b.runOptimized,
+	}
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -1792,26 +1849,80 @@ func (b *BSI) Clone() *BSI {
 }
 
 // Add - In-place sum the contents of another BSI with this BSI, column wise.
+// A column that is missing on one side counts as zero there. Values are
+// signed, and the sum is exact: the BSI is widened as needed, even past 64
+// bits (GetBigValue then returns the sum, while GetValue panics). Add never
+// makes the BSI narrower than it was, so its width only grows, even if the
+// values later get smaller. It does not update MaxValue or MinValue.
 func (b *BSI) Add(other *BSI) {
-
-	b.eBM.Or(&other.eBM)
-	for i := 0; i < len(other.bA); i++ {
-		b.addDigit(&other.bA[i], i)
+	if other == b {
+		other = b.Clone()
 	}
+	b.eBM.Or(&other.eBM)
+	planes := make([]*Bitmap, len(other.bA))
+	for i := range other.bA {
+		planes[i] = &other.bA[i]
+	}
+	b.addPlanes(planes)
 }
 
-func (b *BSI) addDigit(foundSet *Bitmap, i int) {
-
-	if i >= b.BitCount()+1 || b.BitCount() == 0 {
-		b.bA = append(b.bA, Bitmap{})
+// addPlanes adds a two's complement value, given as bit planes whose last
+// plane is the sign, to every column of b. Both operands are sign-extended to
+// one plane more than the wider of the two, so the sum cannot overflow, and
+// the carry out of the sign plane is dropped.
+func (b *BSI) addPlanes(planes []*Bitmap) {
+	if len(planes) == 0 {
+		return
 	}
-	carry := And(&b.bA[i], foundSet)
-	b.bA[i].Xor(foundSet)
-	if !carry.IsEmpty() {
-		if i+1 >= b.BitCount() {
-			b.bA = append(b.bA, Bitmap{})
+	minLen := len(b.bA)
+	width := len(b.bA)
+	if len(planes) > width {
+		width = len(planes)
+	}
+	width++
+	for len(b.bA) < width {
+		b.bA = append(b.bA, Bitmap{})
+		if n := len(b.bA); n > 1 {
+			b.bA[n-1].Or(&b.bA[n-2])
 		}
-		b.addDigit(carry, i+1)
+	}
+	// carry is nil when there is no carry into plane i.
+	var carry *Bitmap
+	for i := 0; i < width; i++ {
+		y := planes[len(planes)-1]
+		if i < len(planes) {
+			y = planes[i]
+		}
+		if carry == nil && y.IsEmpty() {
+			if i >= len(planes)-1 {
+				// y is the empty sign plane of a non-negative operand from
+				// here on, and there is no carry: no plane above i changes.
+				break
+			}
+			continue
+		}
+		x := &b.bA[i]
+		nextCarry := And(x, y)
+		x.Xor(y) // x now holds x^y
+		if carry != nil {
+			// Xor may install carry's own containers into x when carry has a
+			// high key x does not. Mutating carry after that clears the sum
+			// bit, so take carry&(x^y) first and leave carry alone.
+			term := And(carry, x)
+			x.Xor(carry) // x now holds the sum bit x^y^carry
+			nextCarry.Or(term)
+		}
+		carry = nextCarry
+		if carry.IsEmpty() {
+			carry = nil
+		}
+	}
+	// Drop sign planes that only repeat the one below them.
+	if minLen < 2 {
+		minLen = 2
+	}
+	for n := len(b.bA); n > minLen && b.bA[n-1].Equals(&b.bA[n-2]); n-- {
+		b.bA = b.bA[:n-1]
 	}
 }
 
@@ -1854,11 +1965,14 @@ func transposeWithCounts(input *BSI, filterSet *Bitmap, batch []uint64, resultsC
 }
 
 // Increment - In-place increment of values in a BSI.  Found set select columns for incrementing.
+// A column in foundSet that has no value gets the value 1. If foundSet is nil,
+// every column with a value is incremented. As with Add, the BSI is widened as
+// needed, and never made narrower.
 func (b *BSI) Increment(foundSet *Bitmap) {
 	if foundSet == nil {
 		foundSet = &b.eBM
 	}
-	b.addDigit(foundSet, 0)
+	b.addPlanes([]*Bitmap{foundSet, NewBitmap()})
 	b.eBM.Or(foundSet)
 }
 
@@ -1867,27 +1981,34 @@ func (b *BSI) IncrementAll() {
 	b.Increment(b.GetExistenceBitmap())
 }
 
-// Equals - Check for semantic equality of two BSIs.
+// Equals - Check for semantic equality of two BSIs: they have the same
+// columns, with the same values. Two BSIs of different widths are equal if
+// they hold the same values.
 func (b *BSI) Equals(other *BSI) bool {
 	if !b.eBM.Equals(&other.eBM) {
 		return false
 	}
+	// Compare the planes sign-extended to the wider of the two widths: past
+	// its top, a BSI's planes repeat its sign plane.
+	empty := NewBitmap()
 	for i := 0; i < len(b.bA) || i < len(other.bA); i++ {
-		if i >= len(b.bA) {
-			if !other.bA[i].IsEmpty() {
-				return false
-			}
-		} else if i >= len(other.bA) {
-			if !b.bA[i].IsEmpty() {
-				return false
-			}
-		} else {
-			if !b.bA[i].Equals(&other.bA[i]) {
-				return false
-			}
+		if !b.signExtendedPlane(i, empty).Equals(other.signExtendedPlane(i, empty)) {
+			return false
 		}
 	}
 	return true
+}
+
+// signExtendedPlane returns bit plane i of b. Past the top of b it returns
+// the sign plane, and it returns empty if b has no planes.
+func (b *BSI) signExtendedPlane(i int, empty *Bitmap) *Bitmap {
+	if len(b.bA) == 0 {
+		return empty
+	}
+	if i >= len(b.bA) {
+		i = len(b.bA) - 1
+	}
+	return &b.bA[i]
 }
 
 // GetSizeInBytes - the size in bytes of the data structure

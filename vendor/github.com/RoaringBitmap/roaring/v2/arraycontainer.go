@@ -3,6 +3,7 @@ package roaring
 import (
 	"errors"
 	"fmt"
+	"math"
 )
 
 type arrayContainer struct {
@@ -124,7 +125,8 @@ func (ac *arrayContainer) iaddRange(firstOfRange, endx int) container {
 		return a.iaddRange(firstOfRange, endx)
 	}
 	if cap(ac.content) < newcardinality {
-		tmp := make([]uint16, newcardinality, newcardinality)
+		newCap := max(newcardinality, min(cap(ac.content)*2, arrayDefaultMaxSize))
+		tmp := make([]uint16, newcardinality, newCap)
 		copy(tmp[:indexstart], ac.content[:indexstart])
 		copy(tmp[indexstart+rangelength:], ac.content[indexend:])
 
@@ -428,12 +430,20 @@ func (ac *arrayContainer) iorBitmap(bc2 *bitmapContainer) container {
 	return bc1
 }
 
+// arrayRunInsertMaxRuns is the most runs iorRun16 inserts into the array one
+// at a time. Each insert moves the tail of the array, so past a few runs one
+// merge is usually cheaper.
+const arrayRunInsertMaxRuns = 4
+
 func (ac *arrayContainer) iorRun16(rc *runContainer16) container {
 	runCardinality := rc.getCardinality()
 	// heuristic for if the container should maybe be an
 	// array container.
 	if runCardinality < ac.getCardinality() &&
 		runCardinality+ac.getCardinality() < arrayDefaultMaxSize {
+		if len(rc.iv) > arrayRunInsertMaxRuns {
+			return ac.iorArray(rc.toArrayContainer())
+		}
 		var result container
 		result = ac
 		for _, run := range rc.iv {
@@ -645,7 +655,8 @@ func (ac *arrayContainer) ixorArray(value2 *arrayContainer) container {
 }
 
 func (ac *arrayContainer) ixorBitmap(value2 *bitmapContainer) container {
-	return value2.ixor(ac)
+	// value2 must not be modified: the bitmap that owns it is an argument of Xor
+	return ac.toBitmapContainer().ixorBitmap(value2)
 }
 
 func (ac *arrayContainer) ixorRun16(value2 *runContainer16) container {
@@ -876,17 +887,14 @@ func (ac *arrayContainer) inotClose(firstOfRange, lastOfRange int) container {
 	spanToBeFlipped := lastOfRange - firstOfRange + 1
 
 	newValuesInRange := spanToBeFlipped - currentValuesInRange
-	buffer := make([]uint16, newValuesInRange)
 	cardinalityChange := newValuesInRange - currentValuesInRange
 	newCardinality := len(ac.content) + cardinalityChange
+	if newCardinality > arrayDefaultMaxSize {
+		return ac.toBitmapContainer().inot(firstOfRange, lastOfRange+1)
+	}
+	buffer := make([]uint16, newValuesInRange)
 	if cardinalityChange > 0 {
 		if newCardinality > len(ac.content) {
-			if newCardinality > arrayDefaultMaxSize {
-				bcRet := ac.toBitmapContainer()
-				bcRet.inot(firstOfRange, lastOfRange+1)
-				*ac = *bcRet.toArrayContainer()
-				return bcRet
-			}
 			ac.content = copyOf(ac.content, newCardinality)
 		}
 		base := lastIndex + 1
@@ -1023,7 +1031,7 @@ func (ac *arrayContainer) clone() container {
 }
 
 func (ac *arrayContainer) contains(x uint16) bool {
-	return binarySearch(ac.content, x) >= 0
+	return searchUint16(ac.content, x) >= 0
 }
 
 func (ac *arrayContainer) loadData(bitmapContainer *bitmapContainer) {
@@ -1193,7 +1201,7 @@ func (ac *arrayContainer) nextAbsentValue(target uint16) int {
 	}
 
 	if low == cardinality-1 {
-		return int(ac.content[cardinality-1] + 1)
+		return int(ac.content[cardinality-1]) + 1
 	}
 
 	return int(ac.content[low] + 1)
@@ -1270,49 +1278,55 @@ func newArrayContainerRange(firstOfRun, lastOfRun int) *arrayContainer {
 	return this
 }
 
-func (ac *arrayContainer) numberOfRuns() (nr int) {
-	n := len(ac.content)
-	var runlen uint16
-	var cur, prev uint16
+func (ac *arrayContainer) numberOfRuns() int {
+	return ac.numberOfRunsUpTo(math.MaxInt)
+}
 
-	switch n {
-	case 0:
+// numberOfRunsUpTo is numberOfRuns, but may stop once the count exceeds limit.
+func (ac *arrayContainer) numberOfRunsUpTo(limit int) int {
+	s := ac.content
+	if len(s) == 0 {
 		return 0
-	case 1:
-		return 1
-	default:
-		for i := 1; i < n; i++ {
-			prev = ac.content[i-1]
-			cur = ac.content[i]
-
-			if cur == prev+1 {
-				runlen++
-			} else {
-				if cur < prev {
-					panic("the fundamental arrayContainer assumption of sorted ac.content was broken")
-				}
-				if cur == prev {
-					panic("the fundamental arrayContainer assumption of deduplicated content was broken")
-				} else {
-					nr++
-					runlen = 0
-				}
+	}
+	breaks, i := arrayRunBreaks(s, limit)
+	if breaks < 0 {
+		// not sorted or deduplicated: the scalar loop below panics
+		breaks, i, limit = 0, 1, math.MaxInt
+	}
+	runs := 1 + breaks
+	if runs > limit {
+		return runs
+	}
+	prev := s[i-1]
+	for _, cur := range s[i:] {
+		if cur != prev+1 {
+			if cur < prev {
+				panic("the fundamental arrayContainer assumption of sorted ac.content was broken")
+			}
+			if cur == prev {
+				panic("the fundamental arrayContainer assumption of deduplicated content was broken")
+			}
+			if runs++; runs > limit {
+				return runs
 			}
 		}
-		nr++
+		prev = cur
 	}
-	return
+	return runs
 }
 
 // convert to run or array *if needed*
 func (ac *arrayContainer) toEfficientContainer() container {
-	numRuns := ac.numberOfRuns()
-	sizeAsRunContainer := runContainer16SerializedSizeInBytes(numRuns)
 	sizeAsBitmapContainer := bitmapContainerSizeInBytes()
 	card := ac.getCardinality()
 	sizeAsArrayContainer := arrayContainerSizeInBytes(card)
-	if sizeAsRunContainer < minOfInt(sizeAsBitmapContainer, sizeAsArrayContainer) {
-		return newRunContainer16FromArray(ac)
+	minSize := minOfInt(sizeAsBitmapContainer, sizeAsArrayContainer)
+
+	// beyond this many runs a run container can't be smaller
+	numRuns := ac.numberOfRunsUpTo(minSize / perIntervalRc16Size)
+	sizeAsRunContainer := runContainer16SerializedSizeInBytes(numRuns)
+	if numRuns <= maxRunsInRunContainer && sizeAsRunContainer < minSize {
+		return newRunContainer16FromArrayRuns(ac, numRuns)
 	}
 	if card <= arrayDefaultMaxSize {
 		return ac

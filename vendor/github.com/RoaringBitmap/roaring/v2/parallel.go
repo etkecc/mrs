@@ -19,6 +19,9 @@ type multipleContainers struct {
 	key        uint16
 	containers []container
 	idx        int
+	// buf, when not nil, is the pooled slice that backs containers;
+	// it is returned to its pool once the containers have been consumed.
+	buf *[]container
 }
 
 type keyedContainer struct {
@@ -89,6 +92,7 @@ func (h *bitmapContainerHeap) Next(containers []container) multipleContainers {
 		key,
 		containers,
 		-1,
+		nil,
 	}
 }
 
@@ -201,9 +205,12 @@ func ParHeapOr(parallelism int, bitmaps ...*Bitmap) *Bitmap {
 	resultChan := make(chan keyedContainer, 32)
 	expectedKeysChan := make(chan int)
 
+	// The pool stores pointers to slices: putting a slice value into a
+	// sync.Pool would allocate a new interface value each time (SA6002).
 	pool := sync.Pool{
 		New: func() interface{} {
-			return make([]container, 0, len(bitmaps))
+			s := make([]container, 0, len(bitmaps))
+			return &s
 		},
 	}
 
@@ -221,7 +228,8 @@ func ParHeapOr(parallelism int, bitmaps ...*Bitmap) *Bitmap {
 				input.idx,
 			}
 			resultChan <- kx
-			pool.Put(input.containers[:0])
+			*input.buf = input.containers[:0]
+			pool.Put(input.buf)
 		}
 	}
 
@@ -233,16 +241,19 @@ func ParHeapOr(parallelism int, bitmaps ...*Bitmap) *Bitmap {
 
 	idx := 0
 	for h.Len() > 0 {
-		ck := h.Next(pool.Get().([]container))
+		buf := pool.Get().(*[]container)
+		ck := h.Next(*buf)
 		if len(ck.containers) == 1 {
 			resultChan <- keyedContainer{
 				ck.key,
-				ck.containers[0],
+				ck.containers[0].clone(), // the result must not share it with the input
 				idx,
 			}
-			pool.Put(ck.containers[:0])
+			*buf = ck.containers[:0]
+			pool.Put(buf)
 		} else {
 			ck.idx = idx
+			ck.buf = buf
 			inputChan <- ck
 		}
 		idx++
@@ -338,15 +349,10 @@ func ParOr(parallelism int, bitmaps ...*Bitmap) *Bitmap {
 	var lKey uint16 = MaxUint16
 	var hKey uint16
 
-	bitmapsFiltered := bitmaps[:0]
 	for _, b := range bitmaps {
-		if !b.IsEmpty() {
-			bitmapsFiltered = append(bitmapsFiltered, b)
+		if b.IsEmpty() {
+			continue // no keys
 		}
-	}
-	bitmaps = bitmapsFiltered
-
-	for _, b := range bitmaps {
 		lKey = minOfUint16(lKey, b.highlowcontainer.keys[0])
 		hKey = maxOfUint16(hKey, b.highlowcontainer.keys[b.highlowcontainer.size()-1])
 	}
@@ -376,6 +382,8 @@ func ParOr(parallelism int, bitmaps ...*Bitmap) *Bitmap {
 	} else {
 		chunkCount = parallelism * 4
 		chunkSize = (keyRange + chunkCount - 1) / chunkCount
+		// Only schedule chunks whose starting key is within the key range.
+		chunkCount = (keyRange + chunkSize - 1) / chunkSize
 	}
 
 	if chunkCount*chunkSize < keyRange {
@@ -572,8 +580,14 @@ func lazyIOrOnRange(ra1, ra2 *roaringArray, start, last uint16) *roaringArray {
 				}
 				key1 = ra1.getKeyAtIndex(idx1)
 			} else if key1 > key2 {
-				ra1.insertNewKeyValueAt(idx1, key2, ra2.getContainerAtIndex(idx2))
-				ra1.needCopyOnWrite[idx1] = true
+				// like appendCopy: share the container only if ra2 already marks it
+				c2 := ra2.getContainerAtIndex(idx2)
+				shared := ra2.needsCopyOnWrite(idx2)
+				if !shared {
+					c2 = c2.clone()
+				}
+				ra1.insertNewKeyValueAt(idx1, key2, c2)
+				ra1.needCopyOnWrite[idx1] = shared
 				idx2++
 				idx1++
 				length1++

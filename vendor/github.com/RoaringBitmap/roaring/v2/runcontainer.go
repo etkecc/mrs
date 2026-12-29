@@ -41,6 +41,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"slices"
 )
@@ -72,6 +73,25 @@ var (
 	MaxNumIntervals          = 2048
 	MaxIntervalsSum          = 2048
 )
+
+// maxRunsInRunContainer is the most runs a run container may hold. With
+// 2048 runs or more, a serialized run container (4 bytes per run plus 2
+// bytes) is larger than the 8192 bytes of a bitmap container's words, so
+// operations convert it to an array or a bitmap container instead. The other
+// Roaring implementations never produce such run containers either.
+const maxRunsInRunContainer = 2047
+
+// limitRuns returns rc if it has at most maxRunsInRunContainer runs, and
+// otherwise an equivalent array or bitmap container.
+func (rc *runContainer16) limitRuns() container {
+	if len(rc.iv) <= maxRunsInRunContainer {
+		return rc
+	}
+	if rc.getCardinality() <= arrayDefaultMaxSize {
+		return rc.toArrayContainer()
+	}
+	return newBitmapContainerFromRun(rc)
+}
 
 func newInterval16Range(start, last uint16) interval16 {
 	if last < start {
@@ -203,8 +223,13 @@ func newRunContainer16FromVals(alreadySorted bool, vals ...uint16) *runContainer
 // somewhat efficiently. For reference, see the Java
 // https://github.com/RoaringBitmap/RoaringBitmap/blob/master/src/main/java/org/roaringbitmap/RunContainer.java#L145-L192
 func newRunContainer16FromBitmapContainer(bc *bitmapContainer) *runContainer16 {
+	return newRunContainer16FromBitmapContainerRuns(bc, bc.numberOfRuns())
+}
+
+// newRunContainer16FromBitmapContainerRuns is newRunContainer16FromBitmapContainer
+// for callers which already know nbrRuns == bc.numberOfRuns().
+func newRunContainer16FromBitmapContainerRuns(bc *bitmapContainer, nbrRuns int) *runContainer16 {
 	rc := &runContainer16{}
-	nbrRuns := bc.numberOfRuns()
 	if nbrRuns == 0 {
 		return rc
 	}
@@ -281,6 +306,30 @@ func newRunContainer16FromArray(arr *arrayContainer) *runContainer16 {
 		ah.storeIval(ah.runstart, ah.runlen)
 	}
 	rc.iv = ah.m
+	return rc
+}
+
+// newRunContainer16FromArrayRuns is a faster newRunContainer16FromArray
+// for arrays known to be sorted and deduplicated, with numRuns == arr.numberOfRuns().
+func newRunContainer16FromArrayRuns(arr *arrayContainer, numRuns int) *runContainer16 {
+	rc := &runContainer16{}
+	if numRuns == 0 {
+		return rc
+	}
+	rc.iv = make([]interval16, numRuns)
+
+	k := 0
+	start := arr.content[0]
+	prev := start
+	for _, cur := range arr.content[1:] {
+		if cur != prev+1 {
+			rc.iv[k] = interval16{start: start, length: prev - start}
+			k++
+			start = cur
+		}
+		prev = cur
+	}
+	rc.iv[k] = interval16{start: start, length: prev - start}
 	return rc
 }
 
@@ -373,19 +422,37 @@ func intersectInterval16s(a, b interval16) (res interval16, isEmpty bool) {
 // union merges two runContainer16s, producing
 // a new runContainer16 with the union of rc and b.
 func (rc *runContainer16) union(b *runContainer16) *runContainer16 {
+	if total := len(rc.iv) + len(b.iv); total <= 4 {
+		// too few runs for the buffer below to be worth it
+		return &runContainer16{iv: continueUnion(make([]interval16, 0, total), rc.iv, b.iv)}
+	}
+	// Most results fit in this buffer: they need a single allocation.
+	var buf [64]interval16
+	merged, na, nb := rc.unionInto(buf[:0], b, len(buf))
+	m := slices.Clone(merged)
+	if na < len(rc.iv) || nb < len(b.iv) {
+		m = continueUnion(m, rc.iv[na:], b.iv[nb:])
+	}
+	return &runContainer16{iv: m}
+}
+
+// unionInto appends the merged intervals of rc and b to m and returns the
+// resulting slice. It stops before m gets more than limit intervals: na and nb
+// are the numbers of intervals of rc and b that were merged. The intervals left
+// do not touch those in m, so merging them and appending them to m completes the
+// union, which then has more than limit intervals.
+func (rc *runContainer16) unionInto(m []interval16, b *runContainer16, limit int) (_ []interval16, na, nb int) {
 	// rc is also known as 'a' here, but golint insisted we
 	// call it rc for consistency with the rest of the methods.
-
-	var m []interval16
 
 	alim := len(rc.iv)
 	blim := len(b.iv)
 
-	var na int // next from a
-	var nb int // next from b
+	// na and nb are the next from a and from b
 
 	// merged holds the current merge output, which might
 	// get additional merges before being appended to m.
+	// There is always room for it.
 	var merged interval16
 	var mergedUsed bool // is merged being used at the moment?
 
@@ -420,14 +487,26 @@ func (rc *runContainer16) union(b *runContainer16) *runContainer16 {
 		} else {
 			// !mergedUsed
 			if !canMerge16(cura, curb) {
+				// copy every run that ends before the other side's next run
 				if cura.start < curb.start {
-					m = append(m, cura)
-					na++
+					next := rc.indexOfIntervalAtOrAfter(int(curb.start)-1, na+1)
+					if next-na > limit-len(m) {
+						return m, na, nb
+					}
+					m = append(m, rc.iv[na:next]...)
+					na = next
 				} else {
-					m = append(m, curb)
-					nb++
+					next := b.indexOfIntervalAtOrAfter(int(cura.start)-1, nb+1)
+					if next-nb > limit-len(m) {
+						return m, na, nb
+					}
+					m = append(m, b.iv[nb:next]...)
+					nb = next
 				}
 			} else {
+				if len(m) >= limit {
+					return m, na, nb
+				}
 				merged = mergeInterval16s(cura, curb)
 				mergedUsed = true
 				na = rc.indexOfIntervalAtOrAfter(int(merged.last())+1, na+1)
@@ -472,6 +551,9 @@ func (rc *runContainer16) union(b *runContainer16) *runContainer16 {
 
 		m = append(m, merged)
 	}
+	if alim-na+blim-nb > limit-len(m) {
+		return m, na, nb
+	}
 	if na < alim {
 		m = append(m, rc.iv[na:]...)
 	}
@@ -479,8 +561,7 @@ func (rc *runContainer16) union(b *runContainer16) *runContainer16 {
 		m = append(m, b.iv[nb:]...)
 	}
 
-	res := &runContainer16{iv: m}
-	return res
+	return m, alim, blim
 }
 
 // unionCardinality returns the cardinality of the merger of two runContainer16s,  the union of rc and b.
@@ -598,6 +679,11 @@ func (rc *runContainer16) unionCardinality(b *runContainer16) uint {
 
 // indexOfIntervalAtOrAfter is a helper for union.
 func (rc *runContainer16) indexOfIntervalAtOrAfter(key int, startIndex int) int {
+	// union only asks for keys past rc.iv[startIndex-1], so a key at or
+	// before the end of rc.iv[startIndex] needs no search.
+	if startIndex < len(rc.iv) && int(rc.iv[startIndex].last()) >= key {
+		return startIndex
+	}
 	w, already, _ := rc.searchRange(key, startIndex, 0)
 	if already {
 		return w
@@ -803,8 +889,24 @@ toploop:
 
 // get returns true iff key is in the container.
 func (rc *runContainer16) contains(key uint16) bool {
-	_, in, _ := rc.search(int(key))
-	return in
+	iv := rc.iv
+	n := len(iv)
+	if n == 0 {
+		return false
+	}
+	// Branchless search for the last interval whose start is <= key
+	// (or interval 0 if there is none). The mask is all ones when
+	// iv[base+half].start <= key and zero otherwise.
+	base := 0
+	for n > 1 {
+		half := n >> 1
+		mask := ^((int(key) - int(iv[base+half].start)) >> 63)
+		base += half & mask
+		n -= half
+	}
+	// If key < iv[base].start, the difference is negative and becomes
+	// a huge unsigned value, so the comparison fails as it should.
+	return uint(int(key)-int(iv[base].start)) <= uint(iv[base].length)
 }
 
 // numIntervals returns the count of intervals in the container.
@@ -1421,6 +1523,9 @@ func intersectWithLeftover16(astart, alast, bstart, blast int) (isOverlap, isLef
 }
 
 func (rc *runContainer16) findNextIntervalThatIntersectsStartingFrom(startIndex int, key int) (index int, done bool) {
+	if startIndex+1 < len(rc.iv) && int(rc.iv[startIndex+1].start) > key {
+		return startIndex, false
+	}
 	w, _, _ := rc.searchRange(key, startIndex, 0)
 	// rc.search always returns w < len(rc.iv)
 	if w < startIndex {
@@ -1705,8 +1810,12 @@ func (rc *runContainer16) AndNotRunContainer16(b *runContainer16) *runContainer1
 	if len(b.iv) == 0 || len(rc.iv) == 0 {
 		return rc
 	}
+	return &runContainer16{iv: rc.andNotInto(nil, b)}
+}
 
-	dst := newRunContainer16()
+// andNotInto appends the intervals of the difference between rc and b to m and
+// returns the resulting slice. Neither rc nor b may be empty.
+func (rc *runContainer16) andNotInto(m []interval16, b *runContainer16) []interval16 {
 	apos := 0
 	bpos := 0
 
@@ -1724,7 +1833,7 @@ func (rc *runContainer16) AndNotRunContainer16(b *runContainer16) *runContainer1
 		switch {
 		case alast < bstart:
 			// output the first run
-			dst.iv = append(dst.iv, newInterval16Range(astart, alast))
+			m = append(m, newInterval16Range(astart, alast))
 			apos++
 			if apos < alen {
 				astart = a.iv[apos].start
@@ -1743,7 +1852,7 @@ func (rc *runContainer16) AndNotRunContainer16(b *runContainer16) *runContainer1
 			// alast >= bstart
 			// blast >= astart
 			if astart < bstart {
-				dst.iv = append(dst.iv, newInterval16Range(astart, bstart-1))
+				m = append(m, newInterval16Range(astart, bstart-1))
 			}
 			if alast > blast {
 				astart = blast + 1
@@ -1757,14 +1866,14 @@ func (rc *runContainer16) AndNotRunContainer16(b *runContainer16) *runContainer1
 		}
 	}
 	if apos < alen {
-		dst.iv = append(dst.iv, newInterval16Range(astart, alast))
+		m = append(m, newInterval16Range(astart, alast))
 		apos++
 		if apos < alen {
-			dst.iv = append(dst.iv, a.iv[apos:]...)
+			m = append(m, a.iv[apos:]...)
 		}
 	}
 
-	return dst
+	return m
 }
 
 func (rc *runContainer16) numberOfRuns() (nr int) {
@@ -2061,7 +2170,7 @@ func (rc *runContainer16) iaddRange(firstOfRange, endx int) container {
 		},
 	})
 	*rc = *rc.union(addme)
-	return rc
+	return rc.limitRuns()
 }
 
 // remove the values in the range [firstOfRange,endx)
@@ -2076,7 +2185,7 @@ func (rc *runContainer16) iremoveRange(firstOfRange, endx int) container {
 	}
 	x := newInterval16Range(uint16(firstOfRange), uint16(endx-1))
 	rc.isubtract(x)
-	return rc
+	return rc.limitRuns()
 }
 
 // not flip the values in the range [firstOfRange,endx)
@@ -2085,7 +2194,7 @@ func (rc *runContainer16) not(firstOfRange, endx int) container {
 		panic(fmt.Sprintf("invalid %v = endx > firstOfRange = %v", endx, firstOfRange))
 	}
 
-	return rc.Not(firstOfRange, endx)
+	return rc.Not(firstOfRange, endx).limitRuns()
 }
 
 // Not flips the values in the range [firstOfRange,endx).
@@ -2197,7 +2306,7 @@ func (rc *runContainer16) or(a container) container {
 	}
 	switch c := a.(type) {
 	case *runContainer16:
-		return rc.union(c)
+		return rc.union(c).limitRuns()
 	case *arrayContainer:
 		return rc.orArray(c)
 	case *bitmapContainer:
@@ -2270,14 +2379,141 @@ func (rc *runContainer16) ior(a container) container {
 	panic("unsupported container type")
 }
 
+// runInsertMaxRuns is the most runs inplaceUnion inserts one at a time. Each
+// insert shifts the runs after it, so past a few a merge is usually cheaper.
+const runInsertMaxRuns = 16
+
 func (rc *runContainer16) inplaceUnion(rc2 *runContainer16) container {
-	for _, p := range rc2.iv {
-		last := int(p.last())
-		for i := int(p.start); i <= last; i++ {
-			rc.Add(uint16(i))
+	if len(rc2.iv) <= runInsertMaxRuns {
+		for _, p := range rc2.iv {
+			rc.addInterval(p)
 		}
+	} else if rc != rc2 {
+		rc.iv = rc.mergeRuns(rc2)
 	}
 	return rc.toEfficientContainer()
+}
+
+// mergeRuns returns the merged intervals of rc and rc2, which must be distinct.
+// It may use the memory of rc.iv.
+func (rc *runContainer16) mergeRuns(rc2 *runContainer16) []interval16 {
+	if rc2.isEmpty() {
+		return rc.iv
+	}
+	// Only the runs i..j-1 of rc can change.
+	end2 := rc2.iv[len(rc2.iv)-1]
+	last := end2.last()
+	i, j := rc.touchedRuns(int(rc2.iv[0].start), int(last))
+	if i == j {
+		if total := len(rc.iv) + len(rc2.iv); total > cap(rc.iv) && total <= 256 {
+			// slices.Insert could allocate nearly twice the space needed
+			return slices.Concat(rc.iv[:i], rc2.iv, rc.iv[i:])
+		}
+		return slices.Insert(rc.iv, i, rc2.iv...)
+	}
+	if end := rc.iv[j-1]; end.start <= end2.start && last <= end.last() {
+		// leave out the runs of rc2 that this run covers
+		k, _ := slices.BinarySearchFunc(rc2.iv, end.start, func(iv interval16, start uint16) int {
+			return int(iv.start) - int(start)
+		})
+		if k == 0 {
+			return rc.iv
+		}
+		rc2 = &runContainer16{iv: rc2.iv[:k]}
+	}
+
+	// The result often has few runs even if the inputs have many: look for more
+	// space only if it does not fit in this buffer.
+	var buf [256]interval16
+	touched := runContainer16{iv: rc.iv[i:j]}
+	merged, na, nb := touched.unionInto(buf[:0], rc2, len(buf))
+	left, left2, after := touched.iv[na:], rc2.iv[nb:], rc.iv[j:]
+	if len(left)+len(left2) == 0 {
+		// like slices.Replace, without clearing the unused runs
+		total := i + len(merged) + len(after)
+		if total > cap(rc.iv) {
+			return slices.Concat(rc.iv[:i], merged, after)
+		}
+		union := rc.iv[:total]
+		copy(union[i+len(merged):], after)
+		copy(union[i:], merged)
+		return union
+	}
+	if len(left) > 0 && len(left2) > 0 {
+		// a single run may cover all that is left of rc2
+		l := runContainer16{iv: left}
+		if k, _ := l.touchedRuns(int(left2[0].start), int(last)); k < len(left) &&
+			left[k].start <= left2[0].start && left2[len(left2)-1].last() <= left[k].last() {
+			left2 = nil
+		}
+	}
+	total := i + len(merged) + len(left) + len(left2) + len(after) // the most runs that the result can have
+	if total <= cap(rc.iv) {
+		// Move the runs left in rc to the end of the storage and merge from the
+		// start. The merge writes at most one run per run read, so with only
+		// len(left2) runs coming from elsewhere, it cannot overwrite a run not
+		// yet read.
+		storage := rc.iv[:total]
+		moved := storage[total-len(left)-len(after):]
+		copy(moved, rc.iv[i+na:])
+		union := continueUnion(append(storage[:i], merged...), moved[:len(left)], left2)
+		return append(union, moved[len(left):]...)
+	}
+	union := append(make([]interval16, 0, total), rc.iv[:i]...)
+	union = append(continueUnion(append(union, merged...), left, left2), after...)
+	if len(union) >= total/4 {
+		return union // the unused space may serve for the next union
+	}
+	if len(union) <= cap(rc.iv) {
+		return append(rc.iv[:0], union...)
+	}
+	return slices.Clone(union)
+}
+
+// continueUnion appends to m the merged intervals of a and b.
+func continueUnion(m, a, b []interval16) []interval16 {
+	left, left2 := runContainer16{iv: a}, runContainer16{iv: b}
+	m, _, _ = left.unionInto(m, &left2, math.MaxInt)
+	return m
+}
+
+// touchedRuns returns i and j such that the runs i..j-1 of rc are the ones that
+// overlap or touch the values from start to last. If there is none, i and j are
+// the position where a run with these values goes.
+func (rc *runContainer16) touchedRuns(start, last int) (i, j int) {
+	j = len(rc.iv)
+	for i < j {
+		h := int(uint(i+j) >> 1)
+		if int(rc.iv[h].last())+1 < start {
+			i = h + 1
+		} else {
+			j = h
+		}
+	}
+	j = len(rc.iv)
+	for lo := i; lo < j; {
+		h := int(uint(lo+j) >> 1)
+		if int(rc.iv[h].start) <= last+1 {
+			lo = h + 1
+		} else {
+			j = h
+		}
+	}
+	return i, j
+}
+
+// addInterval adds the values of iv in place, merging the runs it touches.
+func (rc *runContainer16) addInterval(iv interval16) {
+	start, last := int(iv.start), int(iv.last())
+	i, j := rc.touchedRuns(start, last)
+	if i == j {
+		rc.iv = slices.Insert(rc.iv, i, iv)
+		return
+	}
+	start = min(start, int(rc.iv[i].start))
+	last = max(last, int(rc.iv[j-1].last()))
+	rc.iv[i] = newInterval16Range(uint16(start), uint16(last))
+	rc.iv = append(rc.iv[:i+1], rc.iv[j:]...)
 }
 
 // Such code should not be used as it will not preserve the container invariants:
@@ -2455,7 +2691,8 @@ func (rc *runContainer16) ixorArray(value2 *arrayContainer) container {
 }
 
 func (rc *runContainer16) ixorBitmap(value2 *bitmapContainer) container {
-	return value2.ixor(rc)
+	// value2 must not be modified: the bitmap that owns it is an argument of Xor
+	return rc.toBitmapContainer().ixorBitmap(value2)
 }
 
 func (rc *runContainer16) ixorRunContainer16(value2 *runContainer16) container {
@@ -2636,7 +2873,7 @@ func (rc *runContainer16) toBitmapContainer() *bitmapContainer {
 	bc := newBitmapContainer()
 	bc.cardinality = 0
 	for i := range rc.iv {
-		bc.cardinality += rc.iv[i].runlen()
+		// iaddRange updates bc.cardinality
 		bc.iaddRange(int(rc.iv[i].start), int(rc.iv[i].last())+1)
 	}
 	return bc
@@ -2695,7 +2932,7 @@ func (rc *runContainer16) toEfficientContainer() container {
 	sizeAsBitmapContainer := bitmapContainerSizeInBytes()
 	card := rc.getCardinality()
 	sizeAsArrayContainer := arrayContainerSizeInBytes(card)
-	if sizeAsRunContainer < minOfInt(sizeAsBitmapContainer, sizeAsArrayContainer) {
+	if len(rc.iv) <= maxRunsInRunContainer && sizeAsRunContainer < minOfInt(sizeAsBitmapContainer, sizeAsArrayContainer) {
 		return rc
 	}
 	if card <= arrayDefaultMaxSize {
@@ -2709,7 +2946,7 @@ func (rc *runContainer16) toEfficientContainerFromCardinality(card int) containe
 	sizeAsRunContainer := rc.getSizeInBytes()
 	sizeAsBitmapContainer := bitmapContainerSizeInBytes()
 	sizeAsArrayContainer := arrayContainerSizeInBytes(card)
-	if sizeAsRunContainer < minOfInt(sizeAsBitmapContainer, sizeAsArrayContainer) {
+	if len(rc.iv) <= maxRunsInRunContainer && sizeAsRunContainer < minOfInt(sizeAsBitmapContainer, sizeAsArrayContainer) {
 		return rc
 	}
 	if card <= arrayDefaultMaxSize {
@@ -2720,9 +2957,13 @@ func (rc *runContainer16) toEfficientContainerFromCardinality(card int) containe
 }
 
 func (rc *runContainer16) toArrayContainer() *arrayContainer {
-	ac := newArrayContainer()
-	for i := range rc.iv {
-		ac.iaddRange(int(rc.iv[i].start), int(rc.iv[i].last())+1)
+	ac := newArrayContainerSize(rc.getCardinality())
+	pos := 0
+	for _, iv := range rc.iv {
+		for v := int(iv.start); v <= int(iv.last()); v++ {
+			ac.content[pos] = uint16(v)
+			pos++
+		}
 	}
 	return ac
 }
@@ -2957,32 +3198,27 @@ func (rc *runContainer16) validate() error {
 		}
 	}
 
-	for outeridx := range rc.iv {
-		// The length being stored is the actual length - 1.
-		// So we need to add 1 to get the actual length.
-		// It is not possible to have a run with length 0.
-
-		outerInterval := rc.iv[outeridx]
-		for inneridx := outeridx + 1; inneridx < len(rc.iv); inneridx++ {
-
-			innerInterval := rc.iv[inneridx]
-
-			if outerInterval.equal(innerInterval) {
-				return ErrRunIntervalEqual
-			}
-
-			// only check the start of runs
-			// if the run length overlap the next check will catch that.
-			if outerInterval.start >= innerInterval.start {
-				return ErrRunNonSorted
-			}
-
-			err := isNonContiguousDisjoint(outerInterval, innerInterval)
-			if err != nil {
-				return err
-			}
+	// The checks below are transitive: if each interval is ordered, disjoint
+	// and non-contiguous with the one before it, then every pair is, so one
+	// pass is enough.
+	previous := rc.iv[0]
+	for _, next := range rc.iv[1:] {
+		if previous.equal(next) {
+			return ErrRunIntervalEqual
 		}
 
+		// only check the start of runs
+		// if the run length overlap the next check will catch that.
+		if previous.start >= next.start {
+			return ErrRunNonSorted
+		}
+
+		err := isNonContiguousDisjoint(previous, next)
+		if err != nil {
+			return err
+		}
+
+		previous = next
 	}
 	// A run container need not be the smallest encoding of its values: operations such as
 	// AddOffset can produce run containers that runOptimize would convert.

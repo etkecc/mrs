@@ -1,6 +1,6 @@
 package roaring
 
-func difference(set1 []uint16, set2 []uint16, buffer []uint16) int {
+func localdifference(set1 []uint16, set2 []uint16, buffer []uint16) int {
 	if len(set2) == 0 {
 		buffer = buffer[:len(set1)]
 		copy(buffer, set1)
@@ -54,7 +54,7 @@ func difference(set1 []uint16, set2 []uint16, buffer []uint16) int {
 	return pos
 }
 
-func exclusiveUnion2by2(set1 []uint16, set2 []uint16, buffer []uint16) int {
+func localexclusiveUnion2by2(set1 []uint16, set2 []uint16, buffer []uint16) int {
 	if 0 == len(set2) {
 		buffer = buffer[:len(set1)]
 		copy(buffer, set1[:])
@@ -167,34 +167,6 @@ func union2by2Cardinality(set1 []uint16, set2 []uint16) int {
 		}
 	}
 	return pos
-}
-
-func intersection2by2(
-	set1 []uint16,
-	set2 []uint16,
-	buffer []uint16,
-) int {
-	if len(set1)*64 < len(set2) {
-		return onesidedgallopingintersect2by2(set1, set2, buffer)
-	} else if len(set2)*64 < len(set1) {
-		return onesidedgallopingintersect2by2(set2, set1, buffer)
-	} else {
-		return localintersect2by2(set1, set2, buffer)
-	}
-}
-
-// intersection2by2Cardinality computes the cardinality of the intersection
-func intersection2by2Cardinality(
-	set1 []uint16,
-	set2 []uint16,
-) int {
-	if len(set1)*64 < len(set2) {
-		return onesidedgallopingintersect2by2Cardinality(set1, set2)
-	} else if len(set2)*64 < len(set1) {
-		return onesidedgallopingintersect2by2Cardinality(set2, set1)
-	} else {
-		return localintersect2by2Cardinality(set1, set2)
-	}
 }
 
 // intersects2by2 computes whether the two sets intersect
@@ -572,6 +544,27 @@ func binarySearch(array []uint16, ikey uint16) int {
 		}
 	}
 	return -(low + 1)
+}
+
+// searchUint16 returns the index of ikey in the sorted array, or -1 if
+// it is absent.
+func searchUint16(array []uint16, ikey uint16) int {
+	low, high := 0, len(array)
+	for high-low > 16 {
+		middle := int(uint(low+high) >> 1)
+		if array[middle] < ikey {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	for low < high && array[low] < ikey {
+		low++
+	}
+	if low < len(array) && array[low] == ikey {
+		return low
+	}
+	return -1
 }
 
 // searchResult provides information about a search request.

@@ -326,7 +326,7 @@ func (t Result) ForEach(iterator func(key, value Result) bool) {
 			break
 		}
 		s := i
-		i, value, ok = parseAny(json, i, true)
+		i, value, ok = parseAny(json, i, true, false)
 		if !ok {
 			return
 		}
@@ -517,20 +517,12 @@ func Parse(json string) Result {
 			continue
 		}
 		switch json[i] {
-		case '+', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-			'i', 'I', 'N':
+		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 			value.Type = Number
 			value.Raw, value.Num = tonum(json[i:])
 		case 'n':
-			if i+1 < len(json) && json[i+1] != 'u' {
-				// nan
-				value.Type = Number
-				value.Raw, value.Num = tonum(json[i:])
-			} else {
-				// null
-				value.Type = Null
-				value.Raw = tolit(json[i:])
-			}
+			value.Type = Null
+			value.Raw = tolit(json[i:])
 		case 't':
 			value.Type = True
 			value.Raw = tolit(json[i:])
@@ -1293,9 +1285,9 @@ func parseObject(c *parseContext, i int, path string) (int, bool) {
 		}
 		if rp.wild {
 			if kesc {
-				pmatch = matchLimit(unescape(key), rp.part)
+				pmatch = match.Match(unescape(key), rp.part)
 			} else {
-				pmatch = matchLimit(key, rp.part)
+				pmatch = match.Match(key, rp.part)
 			}
 		} else {
 			if kesc {
@@ -1306,7 +1298,6 @@ func parseObject(c *parseContext, i int, path string) (int, bool) {
 		}
 		hit = pmatch && !rp.more
 		for ; i < len(c.json); i++ {
-			var num bool
 			switch c.json[i] {
 			default:
 				continue
@@ -1354,13 +1345,7 @@ func parseObject(c *parseContext, i int, path string) (int, bool) {
 						return i, true
 					}
 				}
-			case 'n':
-				if i+1 < len(c.json) && c.json[i+1] != 'u' {
-					num = true
-					break
-				}
-				fallthrough
-			case 't', 'f':
+			case 'n', 't', 'f':
 				vc := c.json[i]
 				i, val = parseLiteral(c.json, i)
 				if hit {
@@ -1373,11 +1358,7 @@ func parseObject(c *parseContext, i int, path string) (int, bool) {
 					}
 					return i, true
 				}
-			case '+', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-				'i', 'I', 'N':
-				num = true
-			}
-			if num {
+			case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 				i, val = parseNumber(c.json, i)
 				if hit {
 					c.value.Raw = val
@@ -1390,14 +1371,6 @@ func parseObject(c *parseContext, i int, path string) (int, bool) {
 		}
 	}
 	return i, false
-}
-
-// matchLimit will limit the complexity of the match operation to avoid ReDos
-// attacks from arbitrary inputs.
-// See the github.com/tidwall/match.MatchLimit function for more information.
-func matchLimit(str, pattern string) bool {
-	matched, _ := match.MatchLimit(str, pattern, 10000)
-	return matched
 }
 
 func falseish(t Result) bool {
@@ -1496,9 +1469,9 @@ func queryMatches(rp *arrayPathResult, value Result) bool {
 		case ">=":
 			return value.Str >= rpv
 		case "%":
-			return matchLimit(value.Str, rpv)
+			return match.Match(value.Str, rpv)
 		case "!%":
-			return !matchLimit(value.Str, rpv)
+			return !match.Match(value.Str, rpv)
 		}
 	case Number:
 		rpvn, _ := strconv.ParseFloat(rpv, 64)
@@ -1562,7 +1535,6 @@ func parseArray(c *parseContext, i int, path string) (int, bool) {
 		c.pipe = rp.pipe
 		c.piped = true
 	}
-
 	procQuery := func(qval Result) bool {
 		if rp.query.all {
 			if len(multires) == 0 {
@@ -1631,7 +1603,6 @@ func parseArray(c *parseContext, i int, path string) (int, bool) {
 			} else {
 				ch = c.json[i]
 			}
-			var num bool
 			switch ch {
 			default:
 				continue
@@ -1714,13 +1685,7 @@ func parseArray(c *parseContext, i int, path string) (int, bool) {
 						return i, true
 					}
 				}
-			case 'n':
-				if i+1 < len(c.json) && c.json[i+1] != 'u' {
-					num = true
-					break
-				}
-				fallthrough
-			case 't', 'f':
+			case 'n', 't', 'f':
 				vc := c.json[i]
 				i, val = parseLiteral(c.json, i)
 				if rp.query.on {
@@ -1748,83 +1713,7 @@ func parseArray(c *parseContext, i int, path string) (int, bool) {
 					}
 					return i, true
 				}
-			case '+', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-				'i', 'I', 'N':
-				num = true
-			case ']':
-				if rp.arrch && rp.part == "#" {
-					if rp.alogok {
-						left, right, ok := splitPossiblePipe(rp.alogkey)
-						if ok {
-							rp.alogkey = left
-							c.pipe = right
-							c.piped = true
-						}
-						var indexes = make([]int, 0, 64)
-						var jsons = make([]byte, 0, 64)
-						jsons = append(jsons, '[')
-						for j, k := 0, 0; j < len(alog); j++ {
-							idx := alog[j]
-							for idx < len(c.json) {
-								switch c.json[idx] {
-								case ' ', '\t', '\r', '\n':
-									idx++
-									continue
-								}
-								break
-							}
-							if idx < len(c.json) && c.json[idx] != ']' {
-								_, res, ok := parseAny(c.json, idx, true)
-								if ok {
-									res := res.Get(rp.alogkey)
-									if res.Exists() {
-										if k > 0 {
-											jsons = append(jsons, ',')
-										}
-										raw := res.Raw
-										if len(raw) == 0 {
-											raw = res.String()
-										}
-										jsons = append(jsons, []byte(raw)...)
-										indexes = append(indexes, res.Index)
-										k++
-									}
-								}
-							}
-						}
-						jsons = append(jsons, ']')
-						c.value.Type = JSON
-						c.value.Raw = string(jsons)
-						c.value.Indexes = indexes
-						return i + 1, true
-					}
-					if rp.alogok {
-						break
-					}
-
-					c.value.Type = Number
-					c.value.Num = float64(h - 1)
-					c.value.Raw = strconv.Itoa(h - 1)
-					c.calcd = true
-					return i + 1, true
-				}
-				if !c.value.Exists() {
-					if len(multires) > 0 {
-						c.value = Result{
-							Raw:     string(append(multires, ']')),
-							Type:    JSON,
-							Indexes: queryIndexes,
-						}
-					} else if rp.query.all {
-						c.value = Result{
-							Raw:  "[]",
-							Type: JSON,
-						}
-					}
-				}
-				return i + 1, false
-			}
-			if num {
+			case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 				i, val = parseNumber(c.json, i)
 				if rp.query.on {
 					var qval Result
@@ -1843,6 +1732,84 @@ func parseArray(c *parseContext, i int, path string) (int, bool) {
 					c.value.Num, _ = strconv.ParseFloat(val, 64)
 					return i, true
 				}
+			case ']':
+				if rp.arrch && rp.part == "#" {
+					if rp.alogok {
+						left, right, ok := splitPossiblePipe(rp.alogkey)
+						if ok {
+							rp.alogkey = left
+							c.pipe = right
+							c.piped = true
+						}
+						var indexes []int
+						var jsons []byte
+						var nested bool
+						jsons = append(jsons, '[')
+						for j, k := 0, 0; j < len(alog); j++ {
+							idx := alog[j]
+							for idx < len(c.json) {
+								switch c.json[idx] {
+								case ' ', '\t', '\r', '\n':
+									idx++
+									continue
+								}
+								break
+							}
+							if idx < len(c.json) && c.json[idx] != ']' {
+								_, r0, ok := parseAny(c.json, idx, true, false)
+								if ok {
+									r1 := r0.Get(rp.alogkey)
+									if r1.Exists() {
+										if k > 0 {
+											jsons = append(jsons, ',')
+										}
+										nested = nested || len(r1.Indexes) > 0
+										raw := r1.Raw
+										if len(raw) == 0 {
+											raw = r1.String()
+										}
+										jsons = append(jsons, []byte(raw)...)
+										indexes = append(indexes, r1.Index)
+										k++
+									}
+								}
+							}
+						}
+						jsons = append(jsons, ']')
+						c.value.Type = JSON
+						c.value.Raw = string(jsons)
+						c.value.Indexes = indexes
+						if nested || rp.alogkey == "#" {
+							c.value.Index = 0
+							c.value.Indexes = nil
+						}
+						return i + 1, true
+					}
+					if rp.alogok {
+						break
+					}
+					c.value.Type = Number
+					c.value.Num = float64(h - 1)
+					c.value.Raw = strconv.Itoa(h - 1)
+					c.value.Indexes = nil
+					c.calcd = true
+					return i + 1, true
+				}
+				if !c.value.Exists() {
+					if len(multires) > 0 {
+						c.value = Result{
+							Raw:     string(append(multires, ']')),
+							Type:    JSON,
+							Indexes: queryIndexes,
+						}
+					} else if rp.query.all {
+						c.value = Result{
+							Raw:  "[]",
+							Type: JSON,
+						}
+					}
+				}
+				return i + 1, false
 			}
 			break
 		}
@@ -1939,7 +1906,7 @@ func ForEachLine(json string, iterator func(line Result) bool) {
 	var res Result
 	var i int
 	for {
-		i, res, _ = parseAny(json, i, true)
+		i, res, _ = parseAny(json, i, true, false)
 		if !res.Exists() {
 			break
 		}
@@ -2274,6 +2241,9 @@ func Get(json, path string) Result {
 				parseArray(c, i, path)
 				break
 			}
+			if c.json[i] > ' ' {
+				return Result{}
+			}
 		}
 	}
 	if c.piped {
@@ -2422,7 +2392,7 @@ func stringLessInsensitive(a, b string) bool {
 // parseAny parses the next value from a json string.
 // A Result is returned when the hit param is set.
 // The return values are (i int, res Result, ok bool)
-func parseAny(json string, i int, hit bool) (int, Result, bool) {
+func parseAny(json string, i int, hit, raw bool) (int, Result, bool) {
 	var res Result
 	var val string
 	for ; i < len(json); i++ {
@@ -2432,15 +2402,17 @@ func parseAny(json string, i int, hit bool) (int, Result, bool) {
 				res.Raw = val
 				res.Type = JSON
 			}
-			var tmp parseContext
-			tmp.value = res
-			fillIndex(json, &tmp)
-			return i, tmp.value, true
+			if !raw {
+				var tmp parseContext
+				tmp.value = res
+				fillIndex(json, &tmp)
+				res = tmp.value
+			}
+			return i, res, true
 		}
 		if json[i] <= ' ' {
 			continue
 		}
-		var num bool
 		switch json[i] {
 		case '"':
 			i++
@@ -2453,20 +2425,16 @@ func parseAny(json string, i int, hit bool) (int, Result, bool) {
 			if hit {
 				res.Type = String
 				res.Raw = val
-				if vesc {
-					res.Str = unescape(val[1 : len(val)-1])
-				} else {
-					res.Str = val[1 : len(val)-1]
+				if !raw {
+					if vesc {
+						res.Str = unescape(val[1 : len(val)-1])
+					} else {
+						res.Str = val[1 : len(val)-1]
+					}
 				}
 			}
 			return i, res, true
-		case 'n':
-			if i+1 < len(json) && json[i+1] != 'u' {
-				num = true
-				break
-			}
-			fallthrough
-		case 't', 'f':
+		case 'n', 't', 'f':
 			vc := json[i]
 			i, val = parseLiteral(json, i)
 			if hit {
@@ -2479,20 +2447,17 @@ func parseAny(json string, i int, hit bool) (int, Result, bool) {
 				}
 				return i, res, true
 			}
-		case '+', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-			'i', 'I', 'N':
-			num = true
-		}
-		if num {
+		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 			i, val = parseNumber(json, i)
 			if hit {
 				res.Raw = val
 				res.Type = Number
-				res.Num, _ = strconv.ParseFloat(val, 64)
+				if !raw {
+					res.Num, _ = strconv.ParseFloat(val, 64)
+				}
 			}
 			return i, res, true
 		}
-
 	}
 	return i, res, false
 }
@@ -2976,7 +2941,7 @@ func execModifier(json, path string) (pathOut, res string, ok bool) {
 func unwrap(json string) string {
 	json = trim(json)
 	if len(json) >= 2 && (json[0] == '[' || json[0] == '{') {
-		json = json[1 : len(json)-1]
+		json = trim(json[1 : len(json)-1])
 	}
 	return json
 }
@@ -3285,11 +3250,13 @@ func modJoin(json, arg string) string {
 			if !value.IsObject() {
 				return true
 			}
-			if idx > 0 {
-				out = append(out, ',')
+			if uw := unwrap(value.Raw); len(uw) > 0 {
+				if idx > 0 {
+					out = append(out, ',')
+				}
+				out = append(out, uw...)
+				idx++
 			}
-			out = append(out, unwrap(value.Raw)...)
-			idx++
 			return true
 		})
 	} else {
@@ -3750,6 +3717,121 @@ func (t Result) Keys() iter.Seq[Result] {
 func (t Result) Values() iter.Seq[Result] {
 	return func(yield func(Result) bool) {
 		t.ForEach(func(_, value Result) bool {
+			return yield(value)
+		})
+	}
+}
+
+// ForEachRaw iterates through values.
+//
+// Works like ForEach but instead of returning Result types it returns the
+// decoded key and the value in its raw JSON format.
+//
+// If the result represents a non-existent value, then no values will be
+// iterated. If the result is an Object, the iterator will pass the key and
+// value of each item. If the result is an Array, the iterator will only pass
+// the value of each item. If the result is not a JSON array or object, the
+// iterator will pass back one value equal to the result.
+func (t Result) ForEachRaw(iter func(key, value string) bool) {
+	if !t.Exists() {
+		return
+	}
+	if t.Type != JSON {
+		iter("", t.Raw)
+		return
+	}
+	json := t.Raw
+	var obj bool
+	var i int
+	var key string
+	var value Result
+	for ; i < len(json); i++ {
+		if json[i] == '{' {
+			i++
+			obj = true
+			break
+		} else if json[i] == '[' {
+			i++
+			break
+		}
+		if json[i] > ' ' {
+			return
+		}
+	}
+	var ok bool
+	var idx int
+	var vesc bool
+	for ; i < len(json); i++ {
+		if obj {
+			if json[i] != '"' {
+				continue
+			}
+			i, key, vesc, ok = parseString(json, i+1)
+			if !ok {
+				return
+			}
+			if vesc {
+				key = unescape(key[1 : len(key)-1])
+			} else {
+				key = key[1 : len(key)-1]
+			}
+		}
+		for ; i < len(json); i++ {
+			if json[i] <= ' ' || json[i] == ',' || json[i] == ':' {
+				continue
+			}
+			break
+		}
+		i, value, ok = parseAny(json, i, true, true)
+		if !ok {
+			return
+		}
+		if !iter(key, value.Raw) {
+			return
+		}
+		idx++
+	}
+}
+
+// AllRaw iterates over a json result.
+//
+// This works identically to All, but returns raw JSON instead of Result types.
+//
+//	for key, value := range res.AllRaw() {
+//		fmt.Printf("%s %s\n", key, value)
+//	}
+func (t Result) AllRaw() iter.Seq2[string, string] {
+	return func(yield func(string, string) bool) {
+		t.ForEachRaw(yield)
+	}
+}
+
+// KeysRaw iterates over a json result.
+//
+// This works identically to Keys, but returns raw JSON instead of Result types.
+//
+//	for key := range res.KeysRaw() {
+//		fmt.Printf("%s\n", key)
+//	}
+func (t Result) KeysRaw() iter.Seq[string] {
+	return func(yield func(string) bool) {
+		t.ForEachRaw(func(key, _ string) bool {
+			return yield(key)
+		})
+	}
+}
+
+// ValuesRaw iterates over a json result.
+//
+// This works identically to values, but returns raw JSON instead of Result
+// types.
+//
+//	for value := range res.ValuesRaw() {
+//		fmt.Printf("%s\n", value)
+//	}
+func (t Result) ValuesRaw() iter.Seq[string] {
+	return func(yield func(string) bool) {
+		t.ForEachRaw(func(_, value string) bool {
 			return yield(value)
 		})
 	}

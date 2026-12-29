@@ -237,12 +237,12 @@ func TestE2EErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("panic answers 500 and logs at ERROR", func(t *testing.T) {
+	t.Run("panic answers 500 and logs at warn", func(t *testing.T) {
 		status, _, _ := do(t, http.MethodGet, base+"/stats", nil)
 		if status != http.StatusInternalServerError {
 			t.Fatalf("status = %d, want %d", status, http.StatusInternalServerError)
 		}
-		if line := sink.String(); !strings.Contains(line, "request failed") || !strings.Contains(line, "level=ERROR") {
+		if line := sink.String(); !strings.Contains(line, "request failed") || !strings.Contains(line, "level=WARN") {
 			t.Errorf("log = %q, want an ERROR line for the failed request", line)
 		}
 	})
