@@ -133,7 +133,7 @@ func (s *Search) Search(ctx context.Context, req *http.Request, q, sortBy string
 	}
 	results, total, err := s.repo.Search(ctx, builtQuery, limit, offset, sort)
 	results = s.addHighlights(originServer, s.removeBlocked(results))
-	log.Info("search request",
+	log.Debug("search request",
 		"error", err,
 		"query", q,
 		"limit", limit,

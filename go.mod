@@ -61,13 +61,13 @@ require (
 	github.com/go-openapi/jsonpointer v1.0.6 // indirect
 	github.com/go-openapi/jsonreference v1.0.5 // indirect
 	github.com/go-openapi/spec v1.0.5 // indirect
-	github.com/go-openapi/swag/conv v0.31.0 // indirect
-	github.com/go-openapi/swag/jsonutils v0.31.0 // indirect
-	github.com/go-openapi/swag/loading v0.31.0 // indirect
-	github.com/go-openapi/swag/pools v0.31.0 // indirect
-	github.com/go-openapi/swag/stringutils v0.31.0 // indirect
-	github.com/go-openapi/swag/typeutils v0.31.0 // indirect
-	github.com/go-openapi/swag/yamlutils v0.31.0 // indirect
+	github.com/go-openapi/swag/conv v0.32.0 // indirect
+	github.com/go-openapi/swag/jsonutils v0.32.0 // indirect
+	github.com/go-openapi/swag/loading v0.32.0 // indirect
+	github.com/go-openapi/swag/pools v0.32.0 // indirect
+	github.com/go-openapi/swag/stringutils v0.32.0 // indirect
+	github.com/go-openapi/swag/typeutils v0.32.0 // indirect
+	github.com/go-openapi/swag/yamlutils v0.32.0 // indirect
 	github.com/golang/snappy v1.0.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/css v1.0.1 // indirect
@@ -85,10 +85,10 @@ require (
 	github.com/sv-tools/openapi v0.4.0 // indirect
 	github.com/swaggo/files/v2 v2.0.2 // indirect
 	github.com/swaggo/swag/v2 v2.0.0-rc6 // indirect
-	github.com/tidwall/gjson v1.22.2 // indirect
+	github.com/tidwall/gjson v1.22.4 // indirect
 	github.com/tidwall/match v1.2.3 // indirect
 	github.com/tidwall/pretty v1.4.0 // indirect
-	github.com/tidwall/sjson v1.2.12 // indirect
+	github.com/tidwall/sjson v1.2.14 // indirect
 	github.com/valyala/fastrand v1.1.0 // indirect
 	github.com/valyala/histogram v1.2.0 // indirect
 	github.com/yuin/goldmark v1.8.8 // indirect

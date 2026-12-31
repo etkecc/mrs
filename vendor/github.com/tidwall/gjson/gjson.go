@@ -305,7 +305,7 @@ func (t Result) ForEach(iterator func(key, value Result) bool) {
 				continue
 			}
 			s := i
-			i, str, vesc, ok = parseString(json, i+1)
+			i, str, vesc, ok = parseString(json, i)
 			if !ok {
 				return
 			}
@@ -723,12 +723,14 @@ func (t Result) Value() any {
 
 func parseString(json string, i int) (int, string, bool, bool) {
 	var s = i
+	i++
 	for ; i < len(json); i++ {
 		if json[i] > '\\' {
 			continue
 		}
 		if json[i] == '"' {
-			return i + 1, json[s-1 : i+1], false, true
+			i++
+			return i, json[s:i], false, true
 		}
 		if json[i] == '\\' {
 			i++
@@ -750,13 +752,14 @@ func parseString(json string, i int) (int, string, bool, bool) {
 							continue
 						}
 					}
-					return i + 1, json[s-1 : i+1], true, true
+					i++
+					return i, json[s:i], true, true
 				}
 			}
 			break
 		}
 	}
-	return i, json[s-1:], false, false
+	return i, json[s:i], false, false
 }
 
 func parseNumber(json string, i int) (int, string) {
@@ -764,7 +767,7 @@ func parseNumber(json string, i int) (int, string) {
 	i++
 	for ; i < len(json); i++ {
 		if json[i] <= ' ' || json[i] == ',' || json[i] == ']' ||
-			json[i] == '}' {
+			json[i] == '}' || json[i] == '|' {
 			return i, json[s:i]
 		}
 	}
@@ -1302,7 +1305,6 @@ func parseObject(c *parseContext, i int, path string) (int, bool) {
 			default:
 				continue
 			case '"':
-				i++
 				i, val, vesc, ok = parseString(c.json, i)
 				if !ok {
 					return i, false
@@ -1474,7 +1476,10 @@ func queryMatches(rp *arrayPathResult, value Result) bool {
 			return !match.Match(value.Str, rpv)
 		}
 	case Number:
-		rpvn, _ := strconv.ParseFloat(rpv, 64)
+		rpvn, err := strconv.ParseFloat(rpv, 64)
+		if err != nil {
+			return false
+		}
 		switch rp.query.op {
 		case "=":
 			return value.Num == rpvn
@@ -1607,7 +1612,6 @@ func parseArray(c *parseContext, i int, path string) (int, bool) {
 			default:
 				continue
 			case '"':
-				i++
 				i, val, vesc, ok = parseString(c.json, i)
 				if !ok {
 					return i, false
@@ -2415,7 +2419,6 @@ func parseAny(json string, i int, hit, raw bool) (int, Result, bool) {
 		}
 		switch json[i] {
 		case '"':
-			i++
 			var vesc bool
 			var ok bool
 			i, val, vesc, ok = parseString(json, i)
@@ -2484,11 +2487,13 @@ func GetManyBytes(json []byte, path ...string) []Result {
 	return res
 }
 
-func validpayload(data []byte, i int) (outi int, ok bool) {
+const maxDepth = 10_000
+
+func validpayload(data []byte, i, d int) (outi int, ok bool) {
 	for ; i < len(data); i++ {
 		switch data[i] {
 		default:
-			i, ok = validany(data, i)
+			i, ok = validany(data, i, d)
 			if !ok {
 				return i, false
 			}
@@ -2507,7 +2512,7 @@ func validpayload(data []byte, i int) (outi int, ok bool) {
 	}
 	return i, false
 }
-func validany(data []byte, i int) (outi int, ok bool) {
+func validany(data []byte, i, d int) (outi int, ok bool) {
 	for ; i < len(data); i++ {
 		switch data[i] {
 		default:
@@ -2515,9 +2520,9 @@ func validany(data []byte, i int) (outi int, ok bool) {
 		case ' ', '\t', '\n', '\r':
 			continue
 		case '{':
-			return validobject(data, i+1)
+			return validobject(data, i+1, d)
 		case '[':
-			return validarray(data, i+1)
+			return validarray(data, i+1, d)
 		case '"':
 			return validstring(data, i+1)
 		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
@@ -2532,7 +2537,10 @@ func validany(data []byte, i int) (outi int, ok bool) {
 	}
 	return i, false
 }
-func validobject(data []byte, i int) (outi int, ok bool) {
+func validobject(data []byte, i, d int) (outi int, ok bool) {
+	if d > maxDepth {
+		return i, false
+	}
 	for ; i < len(data); i++ {
 		switch data[i] {
 		default:
@@ -2549,7 +2557,7 @@ func validobject(data []byte, i int) (outi int, ok bool) {
 			if i, ok = validcolon(data, i); !ok {
 				return i, false
 			}
-			if i, ok = validany(data, i); !ok {
+			if i, ok = validany(data, i, d+1); !ok {
 				return i, false
 			}
 			if i, ok = validcomma(data, i, '}'); !ok {
@@ -2602,12 +2610,15 @@ func validcomma(data []byte, i int, end byte) (outi int, ok bool) {
 	}
 	return i, false
 }
-func validarray(data []byte, i int) (outi int, ok bool) {
+func validarray(data []byte, i, d int) (outi int, ok bool) {
+	if d > maxDepth {
+		return i, false
+	}
 	for ; i < len(data); i++ {
 		switch data[i] {
 		default:
 			for ; i < len(data); i++ {
-				if i, ok = validany(data, i); !ok {
+				if i, ok = validany(data, i, d+1); !ok {
 					return i, false
 				}
 				if i, ok = validcomma(data, i, ']'); !ok {
@@ -2762,7 +2773,7 @@ func validnull(data []byte, i int) (outi int, ok bool) {
 //	}
 //	value := gjson.Get(json, "name.last")
 func Valid(json string) bool {
-	_, ok := validpayload(stringBytes(json), 0)
+	_, ok := validpayload(stringBytes(json), 0, 0)
 	return ok
 }
 
@@ -2775,7 +2786,7 @@ func Valid(json string) bool {
 //
 // If working with bytes, this method preferred over ValidBytes(string(data))
 func ValidBytes(json []byte) bool {
-	_, ok := validpayload(json, 0)
+	_, ok := validpayload(json, 0, 0)
 	return ok
 }
 
@@ -2852,9 +2863,14 @@ func execStatic(path string) (pathOut, res string, ok bool) {
 	name := path[1:]
 	if len(name) > 0 {
 		switch name[0] {
-		case '{', '[', '"', '+', '-', '0', '1', '2', '3', '4', '5', '6', '7',
-			'8', '9':
+		case '{', '[':
 			_, res = parseSquash(name, 0)
+		case '"':
+			_, res, _, _ = parseString(name, 0)
+		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			_, res = parseNumber(name, 0)
+		}
+		if len(res) > 0 {
 			pathOut = name[len(res):]
 			return pathOut, res, true
 		}
@@ -3766,7 +3782,7 @@ func (t Result) ForEachRaw(iter func(key, value string) bool) {
 			if json[i] != '"' {
 				continue
 			}
-			i, key, vesc, ok = parseString(json, i+1)
+			i, key, vesc, ok = parseString(json, i)
 			if !ok {
 				return
 			}

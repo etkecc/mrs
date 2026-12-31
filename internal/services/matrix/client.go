@@ -46,7 +46,7 @@ func (s *Server) GetClientDirectory(ctx context.Context, alias string) (statusCo
 	log := apm.Log(ctx)
 	alias = utils.Unescape(alias)
 
-	log.Info("querying directory", "alias", alias, "origin", "client")
+	log.Debug("querying directory", "alias", alias, "origin", "client")
 	if alias == "" {
 		return http.StatusBadRequest, s.getErrorResp(ctx, "M_INVALID_PARAM", "Room alias invalid")
 	}
@@ -76,7 +76,7 @@ func (s *Server) GetClientDirectory(ctx context.Context, alias string) (statusCo
 func (s *Server) GetClientRoomSummary(ctx context.Context, aliasOrID, via string, onlyMSC3266 bool) (statusCode int, directoryRoom *model.RoomDirectoryRoom) {
 	log := apm.Log(ctx)
 	aliasOrID = utils.Unescape(aliasOrID)
-	log.Info("getting room summary", "aliasOrID", aliasOrID, "origin", "client")
+	log.Debug("getting room summary", "aliasOrID", aliasOrID, "origin", "client")
 	if aliasOrID == "" {
 		return http.StatusBadRequest, nil
 	}
@@ -212,15 +212,15 @@ func (s *Server) roomSummaryVia(ctx context.Context, aliasOrID, via string) *mod
 		log.Warn("cannot build room summary endpoint", "error", err)
 		return nil
 	}
-	log.Info("querying room summary from fallback", "endpoint", endpoint)
+	log.Debug("querying room summary from fallback", "endpoint", endpoint)
 	resp, err := utils.Get(ctx, endpoint)
 	if err != nil {
-		log.Warn("cannot get room summary from fallback", "error", err)
+		log.Debug("cannot get room summary from fallback", "error", err)
 		return nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		log.Warn("fallback returned non-OK status code", "statusCode", resp.StatusCode)
+		log.Debug("fallback returned non-OK status code", "statusCode", resp.StatusCode)
 		return nil
 	}
 	var directoryEntry *model.RoomDirectoryRoom

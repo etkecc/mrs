@@ -185,22 +185,12 @@ func appendBuild(buf []byte, array bool, paths []pathResult, raw string,
 	return buf, nil
 }
 
-// atoui does a rip conversion of string -> unigned int.
 func atoui(r pathResult) (n int, ok bool) {
 	if r.force {
 		return 0, false
 	}
-	if len(r.part) > 8 {
-		n, err := strconv.ParseUint(r.part, 10, 64)
-		return int(n), err == nil && n <= math.MaxInt
-	}
-	for i := 0; i < len(r.part); i++ {
-		if r.part[i] < '0' || r.part[i] > '9' {
-			return 0, false
-		}
-		n = n*10 + int(r.part[i]-'0')
-	}
-	return n, true
+	x, err := strconv.ParseUint(r.part, 10, 64)
+	return int(x), err == nil && x <= math.MaxInt
 }
 
 // appendRepeat repeats string "n" times and appends to buf.
@@ -553,8 +543,8 @@ type sliceHeader struct {
 	cap  int
 }
 
-func set(jstr, path, raw string,
-	stringify, del, optimistic, inplace bool) ([]byte, error) {
+func set(jstr, path, raw string, stringify, del, optimistic, inplace bool,
+) ([]byte, error) {
 	if !del && optimistic && isOptimisticPath(path) {
 		res := gjson.Get(jstr, path)
 		if res.Exists() && res.Index > 0 {
@@ -581,7 +571,6 @@ func set(jstr, path, raw string,
 					}
 					return jbytes[:sz], nil
 				}
-				return []byte(jstr), nil
 			}
 			buf := make([]byte, 0, sz)
 			buf = append(buf, jstr[:res.Index]...)

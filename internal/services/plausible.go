@@ -68,7 +68,7 @@ func (p *Plausible) Track(ctx context.Context, evt *model.AnalyticsEvent) {
 	}
 	// 202 comes back even on a silent drop; this header is the only tell. resp is non-nil past the err guard.
 	if resp.Header.Get("x-plausible-dropped") == "1" {
-		log.Warn("plausible silently dropped the event", "url", eventURL)
+		log.Debug("plausible silently dropped the event", "url", eventURL)
 	}
 }
 
