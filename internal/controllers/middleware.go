@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/etkecc/go-kit"
 	"github.com/labstack/echo/v5"
 	"github.com/labstack/echo/v5/middleware"
 	"golang.org/x/time/rate"
@@ -29,11 +30,12 @@ func errorLogger() echo.HTTPErrorHandler {
 			code = http.StatusInternalServerError
 		}
 		if code >= http.StatusInternalServerError {
-			c.Logger().Warn("request failed",
-				"error", err,
-				"status", code,
+			c.Logger().Warn("request",
 				"method", c.Request().Method,
 				"path", c.Request().URL.Path,
+				"status", code,
+				"ip", kit.AnonymizeIP(c.RealIP()),
+				"error", err,
 			)
 		}
 		handler(c, err)

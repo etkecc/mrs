@@ -177,7 +177,7 @@ github.com/blevesearch/zapx/v16
 # github.com/blevesearch/zapx/v17 v17.2.5
 ## explicit; go 1.25.0
 github.com/blevesearch/zapx/v17
-# github.com/etkecc/go-apm/v2 v2.0.0
+# github.com/etkecc/go-apm/v2 v2.0.1
 ## explicit; go 1.26.0
 github.com/etkecc/go-apm/v2
 # github.com/etkecc/go-echo-basic-auth/v2 v2.0.0

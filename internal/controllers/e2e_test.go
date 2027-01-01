@@ -242,8 +242,8 @@ func TestE2EErrors(t *testing.T) {
 		if status != http.StatusInternalServerError {
 			t.Fatalf("status = %d, want %d", status, http.StatusInternalServerError)
 		}
-		if line := sink.String(); !strings.Contains(line, "request failed") || !strings.Contains(line, "level=WARN") {
-			t.Errorf("log = %q, want an ERROR line for the failed request", line)
+		if line := sink.String(); !strings.Contains(line, "msg=request") || !strings.Contains(line, "level=WARN") || !strings.Contains(line, "status=500") {
+			t.Errorf("log = %q, want a WARN request record for the failed request", line)
 		}
 	})
 

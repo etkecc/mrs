@@ -33,17 +33,17 @@ func NewLogger(ctx context.Context) *slog.Logger {
 		hub = GetHub(ctx)
 	}
 	return slog.New(&reportHandler{
-		next: slog.NewTextHandler(os.Stdout, logOptions(true)),
+		next: slog.NewJSONHandler(os.Stdout, logOptions(true)),
 		hub:  hub,
 	})
 }
 
 // NewLoggerPlain returns a new logger without sentry and healthchecks integration
 func NewLoggerPlain() *slog.Logger {
-	return slog.New(slog.NewTextHandler(os.Stdout, logOptions(false)))
+	return slog.New(slog.NewJSONHandler(os.Stdout, logOptions(false)))
 }
 
-// logOptions returns handler options honoring the package log level without timestamps
+// logOptions returns JSON handler options honoring the package log level without timestamps
 func logOptions(source bool) *slog.HandlerOptions {
 	return &slog.HandlerOptions{AddSource: source, Level: &loglevel, ReplaceAttr: dropTime}
 }

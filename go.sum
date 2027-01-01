@@ -51,8 +51,8 @@ github.com/blevesearch/zapx/v17 v17.2.5/go.mod h1:8SHp6q+3FNVCqPyRiTFZDSRm1WA2G8
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/etkecc/go-apm/v2 v2.0.0 h1:o3ov+Ep69xWe3TfaVNX4ItsjaYcAdMf3kj3WNsL89Rs=
-github.com/etkecc/go-apm/v2 v2.0.0/go.mod h1:TQQ+wDawNaZrNYWuuHTeO/xQU0Rc8qW/JQHn+XW84Vc=
+github.com/etkecc/go-apm/v2 v2.0.1 h1:SE/uzfga6x2+tk4O5v4sur5vOCmEcvbnKUxdXdC1sMk=
+github.com/etkecc/go-apm/v2 v2.0.1/go.mod h1:6gZQSjAJkLK1F9WNI9GOfwkb+/WQ5+nqEzLCTnYbWLo=
 github.com/etkecc/go-echo-basic-auth/v2 v2.0.0 h1:EZ/VjlGrKEQJdUIQwf4vx3u0UQ4wW9URAqTS45bckzA=
 github.com/etkecc/go-echo-basic-auth/v2 v2.0.0/go.mod h1:a09q0vdDc3jrOIZZ3J6g8hbBEH+a8W6slQlbHGvCzvo=
 github.com/etkecc/go-fswatcher v1.0.1 h1:n9hqtjzTS3ETb9hcZe1EqYA1lkkhlzZlztu3hXwFDQc=
